@@ -1,0 +1,54 @@
+; SPDX-License-Identifier: MIT
+; EpiQupProbe.inf - Read-only QUPv3 GENI Stage 0A/0B diagnostic driver for Nothing Phone (1) "spacewar" (SM7325)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/28/2026,1.0.0.2
+CatalogFile = epiqupprobe.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiQupProbe.sys = 1
+
+[DestinationDirs]
+EpiQupProbe.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiQupProbe, NTarm64.10.0...22000
+
+[EpiQupProbe.NTarm64.10.0...22000]
+%DeviceDesc% = EpiQupProbe_Device, ROOT\EPIQUPPROBE
+
+[EpiQupProbe_Device.NT]
+CopyFiles = EpiQupProbe.CopyFiles
+
+[EpiQupProbe.CopyFiles]
+EpiQupProbe.sys
+
+[EpiQupProbe_Device.NT.Services]
+AddService = EpiQupProbe, 0x00000002, EpiQupProbe.Service
+
+[EpiQupProbe.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EpiQupProbe.sys
+
+[EpiQupProbe_Device.NT.Wdf]
+KmdfService = EpiQupProbe, EpiQupProbe.Wdf
+
+[EpiQupProbe.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) QUPv3 Probe Install Disk"
+DeviceDesc   = "Nothing Phone (1) QUPv3 Read-Only Diagnostic Probe"
+ServiceName  = "Nothing Phone (1) QUPv3 Read-Only Probe"
