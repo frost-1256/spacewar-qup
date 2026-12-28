@@ -86,7 +86,7 @@ struct Clocks {
             return false;
         voted = true;
         failure = Stage::ClockTimeout;
-        for (U i = 0; i < 300; ++i) {
+        for (U i = 0; i < 2000; ++i) {
             if ((vote.read(8) & d->vote_mask) != d->vote_mask &&
                 !bank.reassert(vote, d->vote_mask)) {
                 failure = Stage::VoteRepair;
@@ -1041,15 +1041,32 @@ NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     if (!NT_SUCCESS(status))
         return status;
     if (wake != MAXULONG && desc->local_se == 7) {
+        auto wr = WdfCmResourceListGetDescriptor(raw, wake);
+        auto wt = WdfCmResourceListGetDescriptor(translated, wake);
         WDF_INTERRUPT_CONFIG_INIT(&ic, gpioWake, nullptr);
-        ic.PassiveHandling = TRUE;
-        ic.CanWakeDevice = TRUE;
+        ic.PassiveHandling = (wt->u.Interrupt.Level == PASSIVE_LEVEL) ? TRUE : FALSE;
         ic.EvtInterruptWorkItem = wakeWork;
-        ic.InterruptRaw = WdfCmResourceListGetDescriptor(raw, wake);
-        ic.InterruptTranslated = WdfCmResourceListGetDescriptor(translated, wake);
+        ic.InterruptRaw = wr;
+        ic.InterruptTranslated = wt;
         status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &d.wake);
-        if (!NT_SUCCESS(status))
-            return status;
+        if (!NT_SUCCESS(status)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "EpiUart: wake WdfInterruptCreate failed 0x%08X (rawF=0x%X trF=0x%X lvl=%lu)\n",
+                       status, wr->Flags, wt->Flags, wt->u.Interrupt.Level);
+            // Retry with alternate IRQL handling if framework rejected passive/DIRQL mismatch.
+            WDF_INTERRUPT_CONFIG_INIT(&ic, gpioWake, nullptr);
+            ic.PassiveHandling = (wt->u.Interrupt.Level == PASSIVE_LEVEL) ? FALSE : TRUE;
+            ic.EvtInterruptWorkItem = wakeWork;
+            ic.InterruptRaw = wr;
+            ic.InterruptTranslated = wt;
+            status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &d.wake);
+            if (!NT_SUCCESS(status)) {
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "EpiUart: wake WdfInterruptCreate retry failed 0x%08X (continuing without GPIO wake)\n",
+                           status);
+                d.wake = nullptr;
+            }
+        }
     }
     return linkPort(device, d);
 }
