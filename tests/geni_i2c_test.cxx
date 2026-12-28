@@ -208,7 +208,7 @@ int main() {
         Fake f;
         f.fault = c.irq;
         assert(f.run(x) == c.result);
-        assert(f.controls.size() == 1 && f.controls[0] == 4 && f.cmds.size() == 1 && f.forces == 1);
+        assert(f.controls.size() == 1 && f.controls[0] == 4 && f.cmds.size() == 1 && !f.forces);
     }
     for (bool wake : {false, true}) {
         Fake f;

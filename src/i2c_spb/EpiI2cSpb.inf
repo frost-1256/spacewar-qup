@@ -1,0 +1,62 @@
+; SPDX-License-Identifier: MIT
+; EpiI2cSpb.inf - Independent open-source QUPv3 GENI I2C FIFO driver for Nothing Phone (1) "spacewar" (SM7325)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/28/2026,1.0.0.1
+CatalogFile = epii2cspb.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiI2cSpb.sys = 1
+
+[DestinationDirs]
+EpiI2cSpb.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiI2cSpb, NTarm64.10.0...22000
+
+[EpiI2cSpb.NTarm64.10.0...22000]
+%DeviceDesc% = EpiI2cSpb_Device, ACPI\QCOM0A10
+
+[EpiI2cSpb_Device.NT]
+CopyFiles = EpiI2cSpb.CopyFiles
+
+[EpiI2cSpb.CopyFiles]
+EpiI2cSpb.sys
+
+[EpiI2cSpb_Device.NT.HW]
+AddReg = EpiI2cSpb.Power
+
+[EpiI2cSpb.Power]
+HKR,WDF,WdfDirectedPowerTransitionEnable,0x00010001,0
+
+[EpiI2cSpb_Device.NT.Services]
+AddService = EpiI2cSpb, 0x00000002, EpiI2cSpb.Service
+
+[EpiI2cSpb.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+Dependencies  = SpbCx
+ServiceBinary = %13%\EpiI2cSpb.sys
+
+[EpiI2cSpb_Device.NT.Wdf]
+KmdfService = EpiI2cSpb, EpiI2cSpb.Wdf
+
+[EpiI2cSpb.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) QUPv3 I2C Install Disk"
+DeviceDesc   = "Nothing Phone (1) QUPv3 SpbCx I2C FIFO Controller"
+ServiceName  = "Nothing Phone (1) QUPv3 SpbCx I2C FIFO"
+

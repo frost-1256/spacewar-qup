@@ -5,13 +5,8 @@
 namespace geni {
 using U = uint32_t;
 using Transfer = EPII2C_TRANSFER;
-inline bool valid(const Transfer &x) {
-    if (x.abi_version != 1 || (x.flags & ~1u) || x.write_len > 256 || x.read_len > 256 ||
-        !(x.write_len | x.read_len) ||
-        (x.speed_khz && x.speed_khz != 100 && x.speed_khz != 400 && x.speed_khz != 1000))
-        return false;
-    U a = x.addr7;
-    switch (x.bus_id) {
+inline bool targetAllowed(U bus, U a) {
+    switch (bus) {
     case 0:
         return a == 0x20 || a == 0x42 || a == 8 || a == 9 || a == 12 || a == 13 || a == 0x64;
     case 1:
@@ -21,6 +16,13 @@ inline bool valid(const Transfer &x) {
     default:
         return false;
     }
+}
+inline bool valid(const Transfer &x) {
+    if (x.abi_version != 1 || (x.flags & ~1u) || x.write_len > 256 || x.read_len > 256 ||
+        !(x.write_len | x.read_len) ||
+        (x.speed_khz && x.speed_khz != 100 && x.speed_khz != 400 && x.speed_khz != 1000))
+        return false;
+    return targetAllowed(x.bus_id, x.addr7);
 }
 // Caller serializes both the bookkeeping and the VOTE2 read/modify/write.
 struct Votes {
@@ -91,19 +93,21 @@ template <class RegIo, class ClockProvider, class StallFn> struct Engine {
         rxDepth = (s >> 16) & 63;
         if (txDepth < 4 || rxDepth < txDepth || ((t >> 24) & 63) != 32 || ((s >> 24) & 63) != 32)
             return EPII2C_FIFO_ERR;
+        // A polled client must not generate a GSI while sharing a controller.
+        w(0xe1c, 0);
+        w(0xe18, 0);
+        if (r(0xe1c) & 15)
+            return EPII2C_PROTOCOL;
         clock.pins();
         if (!powered())
             return EPII2C_CLOCK_FAIL;
         x.ios_before = r(0x908);
         w(0x28, r(0x28) | 127);
-        w(0xe30, r(0xe30) | 15);
         w(0x24, 127);
-        w(0x20, 1);
+        if ((x.ios_before & 3) != 3)
+            w(0x20, 1);
         if (!released())
             return EPII2C_STUCK_LINES;
-        // Poll raw status with external IRQ routing masked (no ISR on root device).
-        w(0xe1c, 0);
-        w(0xe18, 0);
         w(0x258, r(0x258) & ~1u);
         w(0x618, ~0u);
         w(0x648, ~0u);

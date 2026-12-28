@@ -3,130 +3,18 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <wdmsec.h>
-#include "../core/qup_geni_core.hxx"
-#include "../core/vote_bank.hxx"
+#include "../core/i2c_kmdf.hxx"
 using namespace geni;
 namespace {
-struct Page {
-    PULONG p;
-    bool map(uint64_t address) {
-        PHYSICAL_ADDRESS pa;
-        pa.QuadPart = address;
-        p = (PULONG)MmMapIoSpaceEx(pa, 4096, PAGE_READWRITE | PAGE_NOCACHE);
-        return p != nullptr;
-    }
-    void close() {
-        if (p)
-            MmUnmapIoSpace(p, 4096);
-        p = nullptr;
-    }
-    U read(U offset = 0) { return READ_REGISTER_ULONG(p + (offset & 4095) / 4); }
-    void write(U offset, U v) { WRITE_REGISTER_ULONG(p + (offset & 4095) / 4, v); }
-};
-struct Bus {
-    WDFWAITLOCK lock;
-    Page se, pin[2];
-    bool quarantine, voted;
-    uint64_t total;
-    EPII2C_BUS_INFO stats;
-};
-struct Device {
-    WDFWAITLOCK lock;
-    qup::VoteBank votes;
-    Page vote, cores, ahb[2];
-    Bus buses[3];
-};
+using namespace i2chw;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Device, context)
-struct Guard {
-    WDFWAITLOCK lock;
-    explicit Guard(WDFWAITLOCK l) : lock(l) { WdfWaitLockAcquire(l, nullptr); }
-    ~Guard() { WdfWaitLockRelease(lock); }
-};
-struct Pace {
-    static uint64_t now() {
-        ULONG64 stamp;
-        return KeQueryInterruptTimePrecise(&stamp) / 10;
-    }
-    uint64_t since = now();
-    void operator()() {
-        if (now() - since < 950) {
-            KeStallExecutionProcessor(2);
-            return;
-        }
-        LARGE_INTEGER delay;
-        delay.QuadPart = -1000;
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        since = now();
-    }
-};
-struct Lease {
-    Device &dev;
-    Bus &bus;
-    const qup::SeDescriptor &d;
-    U saved[2] = {};
-    bool switched = false;
-    void pins() {
-        for (U i = 0; i < 2; i++) {
-            saved[i] = bus.pin[i].read();
-            bus.pin[i].write(0, (saved[i] & ~0x3ffu) | 7);
-        }
-        switched = true;
-        KeStallExecutionProcessor(3);
-    }
-    void release(bool restore) {
-        if (switched && restore)
-            for (U i = 0; i < 2; i++)
-                bus.pin[i].write(0, saved[i]);
-        Guard g(dev.lock);
-        if (bus.voted && dev.votes.change(dev.vote, d.vote_mask, false))
-            bus.voted = false;
-    }
-    bool ready() {
-        const auto &wrap = qup::kWrappers[d.wrapper];
-        auto &page = dev.ahb[d.wrapper];
-        U m = page.read(wrap.m_ahb_cbcr), s = page.read(wrap.s_ahb_cbcr);
-        return (dev.vote.read(8) & d.vote_mask) == d.vote_mask && (!(m >> 31) || (m & 2)) &&
-               (!(s >> 31) || (s & 2)) &&
-               !((dev.cores.read(wrap.core_cbcr) | dev.cores.read(wrap.core_2x_cbcr) |
-                  page.read(d.se_cbcr_off)) >>
-                 31) &&
-               !(page.read(d.se_cmd_rcgr_off) & 0x80000001) &&
-               page.read(d.se_cmd_rcgr_off + 20) == 0x21 &&
-               qup::DecodeRcgConfigHz(page.read(d.se_cmd_rcgr_off + 0x1c),
-                                      page.read(d.se_cmd_rcgr_off + 0x5c),
-                                      page.read(d.se_cmd_rcgr_off + 0x9c)) == 19200000;
-    }
-    bool acquire() {
-        {
-            Guard g(dev.lock);
-            // A timed-out release still owns its reference. Reuse it on retry.
-            if (!bus.voted && !dev.votes.change(dev.vote, d.vote_mask, true))
-                return false;
-            bus.voted = true;
-        }
-        for (U i = 0; i < 100; i++) {
-            KeStallExecutionProcessor(2);
-            if ((dev.vote.read(8) & d.vote_mask) != d.vote_mask) {
-                Guard g(dev.lock);
-                if (!dev.votes.reassert(dev.vote, d.vote_mask))
-                    break;
-            }
-            if (ready()) {
-                KeStallExecutionProcessor(2);
-                if (ready())
-                    return true;
-            }
-        }
-        release(false);
-        return false;
-    }
-};
 void closeAll(Device &dev) {
     for (U i = 0; i < 3; ++i)
         if (dev.buses[i].voted && dev.votes.shared && dev.vote.p &&
             dev.votes.change(dev.vote, qup::kAllowlistedSes[i].vote_mask, false))
             dev.buses[i].voted = false;
     dev.votes.close();
+    dev.locks.close();
     dev.vote.close();
     dev.cores.close();
     for (auto &p : dev.ahb)
@@ -148,7 +36,7 @@ NTSTATUS releaseHardware(WDFDEVICE device, WDFCMRESLIST) {
 }
 NTSTATUS enterD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto &dev = *context(device);
-    bool ok = dev.votes.open() && dev.vote.map(0x152000) && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
+    bool ok = dev.locks.open() && dev.votes.open() && dev.vote.map(0x152000) && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
               dev.ahb[1].map(0x118000);
     for (U i = 0; i < 3 && ok; i++) {
         auto &b = dev.buses[i];
@@ -167,7 +55,7 @@ void info(Device &dev, EPII2C_INFO &out) {
     out = {};
     out.abi_version = 1;
     out.driver_version[0] = 1;
-    out.driver_version[3] = 3;
+    out.driver_version[3] = 4;
     for (U i = 0; i < 3; i++) {
         auto &b = dev.buses[i];
         Guard g(b.lock);
@@ -191,7 +79,7 @@ void execute(Device &dev, Transfer &x, bool reset) {
     }
     auto &b = dev.buses[x.bus_id];
     Guard g(b.lock);
-    Lease lease{dev, b, qup::kAllowlistedSes[x.bus_id]};
+    Lease lease{dev, b, qup::kAllowlistedSes[x.bus_id], 1};
     Pace pace;
     Engine<Page, Lease, Pace> engine{b.se, lease, pace, b.quarantine};
     auto start = pace.now();
