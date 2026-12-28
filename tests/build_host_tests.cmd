@@ -16,6 +16,8 @@ set "OUT=%ROOT%\build\test\geni_i2c_test"
 if not exist "%OUT%" mkdir "%OUT%"
 cl /nologo /EHsc /W4 /WX /O2 /Zi /MT /fsanitize=address /std:c++17 /permissive- /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\geni_i2c_test.exe" "%ROOT%\tests\geni_i2c_test.cxx" || exit /b 1
 "%OUT%\geni_i2c_test.exe" || exit /b 1
+set "OUT=%ROOT%\build\test\geni_uart_test"
+if not exist "%OUT%" mkdir "%OUT%"
+cl /nologo /EHsc /W4 /WX /O2 /Zi /MT /fsanitize=address /std:c++17 /permissive- /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\geni_uart_test.exe" "%ROOT%\tests\geni_uart_test.cxx" || exit /b 1
+"%OUT%\geni_uart_test.exe" || exit /b 1
 echo HOST_TESTS_OK
-
-

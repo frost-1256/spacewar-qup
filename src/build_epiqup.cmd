@@ -1,5 +1,5 @@
 @echo off
-rem Build and test-sign the probe and I2C packages for ARM64.
+rem Build and test-sign the probe, I2C and UART packages for ARM64.
 setlocal
 if not defined EWDK set "EWDK=H:"
 set "KIT=%EWDK%\Program Files\Windows Kits\10"
@@ -25,6 +25,7 @@ set "SRC=%~dp0"
 for %%D in ("%~dp0..") do set "ROOT=%%~fD"
 call :package probe EpiQupProbe epiqup-probe epiqup_probe epiqupprobe || exit /b 1
 call :package i2c EpiI2c epii2c epii2c epii2c || exit /b 1
+call :package uart EpiUart epiuart-test epiuart_test epiuart || exit /b 1
 echo BUILD_OK
 exit /b 0
 

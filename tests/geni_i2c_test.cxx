@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../src/core/geni_i2c.hxx"
+#include "../src/core/vote_bank.hxx"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -20,7 +21,8 @@ struct Fake {
     uint64_t now() { return ticks; }
     void operator()() { ticks += 10000; }
     bool power = true;
-    bool ready() { return power; }
+    U checks = 0, failAt = 0;
+    bool ready() { return ++checks != failAt && power; }
     bool acquire() {
         ++calls;
         return clockOk;
@@ -122,7 +124,51 @@ Transfer request(U tx, U rx) {
     }
     return x;
 }
+struct Wait {
+    static uint64_t now() { return 0; }
+    static bool enter(volatile int32_t &busy) { assert(!busy); busy = 1; return true; }
+    static void leave(volatile int32_t &busy) { busy = 0; }
+    static void pause() { assert(false); }
+};
+void sharedClock() {
+    qup::VoteShared refs = {};
+    qup::VoteOps<Wait> bank{&refs};
+    struct Page {
+        U value = 0, arriving = 0;
+        U read(U off) { assert(off == 8); return value; }
+        void write(U off, U v) {
+            assert(off == 8);
+            if ((value | v) & 0x3fc00)
+                assert((v & 0x3c0) == 0x3c0);
+            value = v | arriving;
+            arriving = 0;
+        }
+    } page;
+    assert(bank.change(page, 0xbc0, true));
+    assert(bank.change(page, 0xbc0, false) && !page.value);
+    assert(bank.change(page, 0xbc0, true));
+    page.arriving = 0x283c0;
+    assert(bank.change(page, 0xbc0, false) && page.value == 0x283c0);
+    assert(bank.change(page, 0x83c0, true));
+    page.value &= ~0x3c0u;
+    assert(bank.change(page, 0xbc0, true) && !(refs.bits.owned & 0x3c0));
+    page.value &= ~0x83c0u; // external stale RMW while both clients hold references
+    assert(bank.change(page, 0xbc0, false) && page.value == 0x283c0);
+    page.value &= ~0x8000u;
+    assert(bank.reassert(page, 0x83c0));
+    assert(bank.change(page, 0x83c0, false) && page.value == 0x283c0);
+    auto x = request(38, 0);
+    Fake ok;
+    assert(!ok.run(x));
+    for (U cut : {1u, 2u, ok.checks}) {
+        Fake drop;
+        drop.failAt = cut;
+        assert(drop.run(x) == EPII2C_CLOCK_FAIL && drop.quarantine && !drop.switched);
+        assert(!x.ios_after);
+    }
+}
 int main() {
+    sharedClock();
     for (U n : {1, 2, 3, 4, 5, 32, 33, 38, 64, 255, 256}) {
         Fake t;
         auto x = request(n, 0);

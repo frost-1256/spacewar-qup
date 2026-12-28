@@ -26,10 +26,11 @@ inline bool valid(const Transfer &x) {
 struct Votes {
     U owned, refs[32];
     U acquire(U current, U mask) {
-        owned |= mask & ~current;
-        for (U i = 0; i < 32; i++)
-            if (mask & (1u << i))
-                ++refs[i];
+        for (U i = 0; i < 32; i++) {
+            U bit = 1u << i;
+            if ((mask & bit) && !refs[i]++ && !(current & bit))
+                owned |= bit; // only the first holder establishes ownership
+        }
         return current | mask;
     }
     U release(U current, U mask) {
@@ -91,6 +92,8 @@ template <class RegIo, class ClockProvider, class StallFn> struct Engine {
         if (txDepth < 4 || rxDepth < txDepth || ((t >> 24) & 63) != 32 || ((s >> 24) & 63) != 32)
             return EPII2C_FIFO_ERR;
         clock.pins();
+        if (!powered())
+            return EPII2C_CLOCK_FAIL;
         x.ios_before = r(0x908);
         w(0x28, r(0x28) | 127);
         w(0xe30, r(0xe30) | 15);
@@ -220,7 +223,7 @@ template <class RegIo, class ClockProvider, class StallFn> struct Engine {
         x.ios_before = x.ios_after = x.m_irq_raw = 0;
         if (!clock.acquire())
             return EPII2C_CLOCK_FAIL;
-        U result = initialize(x);
+        U result = powered() ? initialize(x) : EPII2C_CLOCK_FAIL;
         if (!result && !reset) {
             if (x.write_len)
                 result = phase(x, false);
@@ -233,8 +236,12 @@ template <class RegIo, class ClockProvider, class StallFn> struct Engine {
                 result = EPII2C_STUCK_LINES;
             }
         }
-        if (clock.switched && !lost)
-            x.ios_after = r(0x908);
+        if (clock.switched) {
+            if (powered())
+                x.ios_after = r(0x908); // final read also flushes posted SE writes
+            else
+                result = EPII2C_CLOCK_FAIL;
+        }
         if (reset)
             quarantine = result != 0;
         if (result == EPII2C_STUCK_LINES)

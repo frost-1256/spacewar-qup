@@ -1,0 +1,55 @@
+; SPDX-License-Identifier: MIT
+; EpiUart.inf - Independent open-source QUPv3 GENI UART FIFO driver for Nothing Phone (1) "spacewar" (SM7325)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Ports
+ClassGuid   = {4d36e978-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/28/2026,1.0.0.4
+CatalogFile = epiuart.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiUart.sys = 1
+
+[DestinationDirs]
+EpiUart.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiUart, NTarm64.10.0...22000
+
+[EpiUart.NTarm64.10.0...22000]
+%DeviceDesc% = EpiUart_Device, ACPI\QCOM0A16
+
+[EpiUart_Device.NT]
+CopyFiles = EpiUart.CopyFiles
+
+[EpiUart.CopyFiles]
+EpiUart.sys
+
+[EpiUart_Device.NT.Services]
+AddService = EpiUart, 0x00000002, EpiUart.Service
+
+[EpiUart.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EpiUart.sys
+
+[EpiUart_Device.NT.Wdf]
+KmdfService = EpiUart, EpiUart.Wdf
+
+[EpiUart.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) QUPv3 UART Install Disk"
+DeviceDesc   = "Nothing Phone (1) QUPv3 UART FIFO Controller"
+ServiceName  = "Nothing Phone (1) QUPv3 UART FIFO"
+

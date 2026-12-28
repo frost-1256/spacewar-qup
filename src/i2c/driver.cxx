@@ -4,7 +4,7 @@
 #include <wdf.h>
 #include <wdmsec.h>
 #include "../core/qup_geni_core.hxx"
-#include "../core/geni_i2c.hxx"
+#include "../core/vote_bank.hxx"
 using namespace geni;
 namespace {
 struct Page {
@@ -26,13 +26,13 @@ struct Page {
 struct Bus {
     WDFWAITLOCK lock;
     Page se, pin[2];
-    bool quarantine;
+    bool quarantine, voted;
     uint64_t total;
     EPII2C_BUS_INFO stats;
 };
 struct Device {
     WDFWAITLOCK lock;
-    Votes votes;
+    qup::VoteBank votes;
     Page vote, cores, ahb[2];
     Bus buses[3];
 };
@@ -78,7 +78,8 @@ struct Lease {
             for (U i = 0; i < 2; i++)
                 bus.pin[i].write(0, saved[i]);
         Guard g(dev.lock);
-        dev.vote.write(8, dev.votes.release(dev.vote.read(8), d.vote_mask));
+        if (bus.voted && dev.votes.change(dev.vote, d.vote_mask, false))
+            bus.voted = false;
     }
     bool ready() {
         const auto &wrap = qup::kWrappers[d.wrapper];
@@ -98,10 +99,18 @@ struct Lease {
     bool acquire() {
         {
             Guard g(dev.lock);
-            dev.vote.write(8, dev.votes.acquire(dev.vote.read(8), d.vote_mask));
+            // A timed-out release still owns its reference. Reuse it on retry.
+            if (!bus.voted && !dev.votes.change(dev.vote, d.vote_mask, true))
+                return false;
+            bus.voted = true;
         }
         for (U i = 0; i < 100; i++) {
             KeStallExecutionProcessor(2);
+            if ((dev.vote.read(8) & d.vote_mask) != d.vote_mask) {
+                Guard g(dev.lock);
+                if (!dev.votes.reassert(dev.vote, d.vote_mask))
+                    break;
+            }
             if (ready()) {
                 KeStallExecutionProcessor(2);
                 if (ready())
@@ -113,9 +122,11 @@ struct Lease {
     }
 };
 void closeAll(Device &dev) {
-    if (dev.vote.p && dev.votes.owned)
-        dev.vote.write(8, dev.vote.read(8) & ~dev.votes.owned);
-    dev.votes = {};
+    for (U i = 0; i < 3; ++i)
+        if (dev.buses[i].voted && dev.votes.shared && dev.vote.p &&
+            dev.votes.change(dev.vote, qup::kAllowlistedSes[i].vote_mask, false))
+            dev.buses[i].voted = false;
+    dev.votes.close();
     dev.vote.close();
     dev.cores.close();
     for (auto &p : dev.ahb)
@@ -137,7 +148,7 @@ NTSTATUS releaseHardware(WDFDEVICE device, WDFCMRESLIST) {
 }
 NTSTATUS enterD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto &dev = *context(device);
-    bool ok = dev.vote.map(0x152000) && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
+    bool ok = dev.votes.open() && dev.vote.map(0x152000) && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
               dev.ahb[1].map(0x118000);
     for (U i = 0; i < 3 && ok; i++) {
         auto &b = dev.buses[i];
@@ -155,7 +166,8 @@ NTSTATUS enterD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
 void info(Device &dev, EPII2C_INFO &out) {
     out = {};
     out.abi_version = 1;
-    out.driver_version[0] = out.driver_version[3] = 1;
+    out.driver_version[0] = 1;
+    out.driver_version[3] = 3;
     for (U i = 0; i < 3; i++) {
         auto &b = dev.buses[i];
         Guard g(b.lock);
