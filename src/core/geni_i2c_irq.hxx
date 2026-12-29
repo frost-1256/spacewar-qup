@@ -4,7 +4,7 @@
 #include "geni_i2c.hxx"
 namespace spbfifo {
 using namespace geni;
-constexpr U pending = 0xffffffff, cancelled = 0xfffffffe;
+constexpr U pending = 0xffffffff, cancelled = 0xfffffffe, maxTransfer = 560;
 inline int slot(uint64_t base, U gsi) {
     return base == 0x984000 && gsi == 634 ? 0 : base == 0xa84000 && gsi == 386 ? 2 : -1;
 }
@@ -102,7 +102,7 @@ struct Engine {
         return EPII2C_OK;
     }
     template<class Io> U start(Io &io, Target t, Segment s, bool more) {
-        if (!allowed(t) || !s.data || !s.length || s.length > 256 || accept || !tx || !rx)
+        if (!allowed(t) || !s.data || !s.length || s.length > maxTransfer || accept || !tx || !rx)
             return EPII2C_BAD_PARAM;
         if (!mask(io) || (io.read(0x40) & 0x1001)) return EPII2C_PROTOCOL;
         seg = s;

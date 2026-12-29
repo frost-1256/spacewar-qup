@@ -33,7 +33,7 @@ struct Controller {
     SpbStats stats;
     uint64_t elapsed, expiry;
     bool owned, held, online, published;
-    uint8_t data[256];
+    uint8_t data[spbfifo::maxTransfer];
     Bus &bus() { return hw.buses[desc->slot]; }
     Lease lease() { return {hw, bus(), *desc, 2}; }
 };
@@ -213,7 +213,7 @@ U transfer(Controller &d, SPBREQUEST r, Target t, const SPB_REQUEST_PARAMETERS &
         SPB_TRANSFER_DESCRIPTOR_INIT(&x);
         PMDL mdl = nullptr;
         SpbRequestGetTransferParameters(r, i, &x, &mdl);
-        if (!x.TransferLength || x.TransferLength > 256 || x.DelayInUs > 100000 - delays ||
+        if (!x.TransferLength || x.TransferLength > spbfifo::maxTransfer || x.DelayInUs > 100000 - delays ||
             (x.Direction != SpbTransferDirectionFromDevice && x.Direction != SpbTransferDirectionToDevice) ||
             !copyChain(mdl, nullptr, U(x.TransferLength), false))
             return EPII2C_BAD_PARAM;
@@ -406,7 +406,7 @@ NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, siz
         RtlZeroMemory(info, out);
         if (out == sizeof(SpbInfo)) {
             info->version[0] = 1;
-            info->version[3] = 4;
+            info->version[3] = 6;
         }
         for (U i = 0; i < 2; ++i) {
             auto ptr = h.ports[i];

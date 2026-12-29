@@ -81,14 +81,14 @@ struct Fake {
 };
 constexpr Target aw{0,0x20,400};
 void segment(Fake &f, Fifo &e, Target t, U n, bool read, bool more, bool split) {
-    uint8_t data[257] = {};
+    uint8_t data[spbfifo::maxTransfer + 1] = {};
     for (U i = 0; i < n; ++i) data[i] = read ? 0xff : uint8_t(i);
     data[n] = 0xcc;
     assert(e.start(f, t, {data,n,read}, more) == pending);
     assert(f.commands.back() == (((read ? 2u : 1u) << 27) | (t.address << 9) | (more ? 4u : 0u)));
     U steps = 0;
     while (f.left) {
-        assert(++steps < 40);
+        assert(++steps < 80);
         if (!read) {
             assert(!f.irq(e, txEvent));
         } else {
@@ -122,7 +122,32 @@ void fifo() {
         segment(f,e,t,38,true,true,true);
         segment(f,e,t,256,false,true,false);
         segment(f,e,t,1,true,false,false);
+        // NCI 2.0 max (258 B), NXP FW max (554 B), and hard cap (560 B)
+        for (U n : {257u, 258u, 554u, spbfifo::maxTransfer}) {
+            segment(f,e,t,n,false,false,false);
+            segment(f,e,t,n,true,false,n%2 == 0);
+        }
         assert(!e.stretched && !f.read(0xe1c));
+    }
+    // Verify bus 2 (IC10 1.1) NFC target 0x28 at 400 kHz and 1000 kHz for 258 B / 554 B / 560 B,
+    // plus strict >560 B and 0 B rejection.
+    for (U speed : {400u, 1000u}) {
+        Fake f;
+        Fifo e = {};
+        Target nfc{2, 0x28, speed};
+        assert(e.quiesce(f,f) && !e.configure(f,nfc));
+        segment(f,e,nfc,258,false,false,false);
+        segment(f,e,nfc,258,true,false,true);
+        segment(f,e,nfc,554,false,false,false);
+        segment(f,e,nfc,554,true,false,false);
+        segment(f,e,nfc,560,false,false,false);
+        uint8_t big[561] = {};
+        U before = f.calls;
+        assert(e.start(f,nfc,{big,0,false},false) == EPII2C_BAD_PARAM);
+        assert(e.start(f,nfc,{big,561,false},false) == EPII2C_BAD_PARAM);
+        assert(e.start(f,nfc,{big,561,true},false) == EPII2C_BAD_PARAM);
+        assert(e.start(f,nfc,{big,1024,false},false) == EPII2C_BAD_PARAM);
+        assert(f.calls == before);
     }
 }
 void takeover() {
