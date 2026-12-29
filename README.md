@@ -13,9 +13,9 @@ All three active QUPv3 bus protocols (**I²C + SpbCx**, **UART PIO + Bluetooth H
 | **QUP1 SE1 (`1.1`)** | `0x00A84000` | `0x0` **FIFO** (`FW 0x0303` I²C, 19.2 MHz DFS) | **PROVEN (`EpiI2cSpb v1.0.0.4` GSI 386)** | **sn-nci** (`0x28` NFC `IC10`) — SpbCx interrupt-driven (`408 µs`, GIC 386 verified) + QUP1 wrapper lease provider |
 | **QUP0 SE5 (`0.5`)** | `0x00994000` | `0x0` **FIFO** (`FW 0x0204` UART, 7.3728–100 MHz `PoFx` P-states) | **PROVEN (`EpiUart v1.0.0.9`)** | Debug UART (`UARD` / `COM1`): all 8 live gates (`info`, `step-reopen`, `rate-check`, `loopback 115200 256B`, `loopback 3M 256B/4KiB/64KiB`, `clock-cycle`), 0 overrun/framing/parity errors |
 | **QUP0 SE7 (`0.7`)** | `0x0099C000` | `0x0` **FIFO** (`FW 0x0204` UART, 48 MHz, 32×32 RX) | **PROVEN (`EpiUart v1.0.0.9`)** | **WCN6750 Bluetooth HCI UART** (`UAR8` / `COM2`): live `qcuart7325.sys` replacement — WCN6750 FW download, `Bluetooth Radio` + BLE HID enumeration, private clock IOCTLs (`0x001B00CC`/`0x001B00D0`) |
-| **QUP1 SE5 (`1.5`) + QGP1** | `0x00A94000` + `0x00A04000` | `0x1` **GPI-DMA ONLY** (`FW 0x0102` SPI, 48 MHz DFS Lv2) | **PROVEN (`EpiGpi v1.0.0.4` + `EpiSpi v1.0.0.6`)** | **FT3680** Touch SPI (`SP14`, 6 MHz Mode 0 full-duplex): live `qcgpi7325.sys` + `qcspi7325.sys` replacement — `PoFxRegisterComponentPerfStates` (`perf_idx=2` 48 MHz), `CONFIG0.D2=0x00020008` hardware DFS switch (`0x21→0x25`), cold-boot verified (`>16,000` full-duplex transfers, `0` errors/timeouts, `~605–643 µs` avg) |
+| **QUP1 SE5 (`1.5`) + QGP1** | `0x00A94000` + `0x00A04000` | `0x1` **GPI-DMA ONLY** (`FW 0x0102` SPI, 48 MHz DFS Lv2) | **PROVEN (`EpiGpi v1.0.0.5` + `EpiSpi v1.0.0.6`)** | **FT3680** Touch SPI (`SP14`, 6 MHz Mode 0 full-duplex): live `qcgpi7325.sys` + `qcspi7325.sys` replacement — `PoFxRegisterComponentPerfStates` (`perf_idx=2` 48 MHz), `CONFIG0.D2=0x00020008` hardware DFS switch (`0x21→0x25`), cold-boot verified (`>16,000` full-duplex transfers, `0` errors/timeouts, `~485–643 µs` avg) |
 
-*(QUP1 SE6 `0x00A98000` is the TZ-protected under-display Goodix fingerprint sensor and is strictly excluded from all allowlists. Unused `QGP0` `ACPI\QCOM0A88\0` is rejected cleanly with `STATUS_NOT_SUPPORTED`.)*
+*(QUP1 SE6 `0x00A98000` is the TZ-protected under-display Goodix fingerprint sensor and is strictly excluded from all allowlists. Unused `QGP0` `ACPI\QCOM0A88\0` starts as a strictly passive zero-MMIO / zero-IRQ / zero-DMA stub so DSDT `I2C2._DEP = { PEP0, QGP0, MMU0 }` stays satisfied.)*
 
 ## Safety Invariants (Live-Proven)
 
@@ -34,7 +34,7 @@ All three active QUPv3 bus protocols (**I²C + SpbCx**, **UART PIO + Bluetooth H
 - **`src/i2c_spb/` (`EpiI2cSpb.sys` + `epii2c-spb-test.exe`, `v1.0.0.4`)**: KMDF 1.31 + **SpbCx 1.1** interrupt-driven GENI I²C controller (`ACPI\QCOM0A10\2` & `\A`) + QUP0/QUP1 `PoFx` wrapper lease provider.
 - **`src/i2c/` (`EpiI2c.sys` + `epii2c.exe`, `v1.0.0.7`)**: KMDF 1.31 hardware GENI I²C controller (`\Device\EpiI2c`, ABI v1), consumed live at 400 kHz by [`spacewar-glyph`](https://github.com/frost-1256/spacewar-glyph) (`v1.0.0.5+`) and [`spacewar-audio`](https://github.com/frost-1256/spacewar-audio) (`v1.1.0.2+`).
 - **`src/uart/` (`EpiUart.sys` + `epiuart-test.exe`, `v1.0.0.9`)**: Direct KMDF 1.31 GENI UART PIO driver (`ACPI\QCOM0A16`, `COM1` & Bluetooth `COM2`).
-- **`src/gpi/` (`EpiGpi.sys`, `v1.0.0.4`)**: KMDF 1.31 QUP1 GPI DMA provider (`ACPI\QCOM0A88\1`, GPII slot 0/1, GSI 311/312) replacing `qcgpi7325.sys`.
+- **`src/gpi/` (`EpiGpi.sys`, `v1.0.0.5`)**: KMDF 1.31 QUP1 GPI DMA provider (`ACPI\QCOM0A88\1`, GPII slot 0/1, GSI 311/312) replacing `qcgpi7325.sys`, plus passive zero-MMIO `_DEP` stub on `QGP0` (`ACPI\QCOM0A88\0`) so `I2C2` enumerates cleanly.
 - **`src/spi/` (`EpiSpi.sys` + `epispi-test.exe`, `v1.0.0.6`)**: KMDF 1.31 + **SpbCx 1.1** QUP1 SE5 SPI controller (`ACPI\QCOM0A0E\E`, `SP14`, `DISCOVERABLE_PSTATE` 48 MHz DFS) replacing `qcspi7325.sys` for `spacewar-ft3680`.
 - **`src/probe/` (`EpiQupProbe.sys` + `epiqup-probe.exe`, `v1.0.0.3`)**: Strictly read-only allowlisted Stage 0A/0B diagnostic probe.
 

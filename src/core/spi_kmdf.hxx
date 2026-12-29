@@ -14,7 +14,7 @@ using i2chw::Pace;
 using i2chw::Page;
 struct Resources {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR r[2], t[2];
-    static bool matches(WDFDEVICE dev, bool g) {
+    static bool matchesInstance(WDFDEVICE dev, PCWSTR expected) {
         WDF_DEVICE_PROPERTY_DATA prop;
         WDF_DEVICE_PROPERTY_DATA_INIT(&prop, &DEVPKEY_Device_InstanceId);
         WCHAR id[128] = {};
@@ -22,9 +22,15 @@ struct Resources {
         DEVPROPTYPE type = 0;
         if (!NT_SUCCESS(WdfDeviceQueryPropertyEx(dev, &prop, sizeof(id), id, &bytes, &type)) ||
             type != DEVPROP_TYPE_STRING || bytes < 2 || bytes > sizeof(id) || id[bytes / 2 - 1] ||
-            _wcsicmp(id, g ? L"ACPI\\QCOM0A88\\1" : L"ACPI\\QCOM0A0E\\E"))
+            _wcsicmp(id, expected))
             return false;
         return true;
+    }
+    static bool matches(WDFDEVICE dev, bool g) {
+        return matchesInstance(dev, g ? L"ACPI\\QCOM0A88\\1" : L"ACPI\\QCOM0A0E\\E");
+    }
+    static bool matchesQgp0(WDFDEVICE dev) {
+        return matchesInstance(dev, L"ACPI\\QCOM0A88\\0");
     }
     bool check(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translated, bool g) {
         if (!matches(dev, g)) return false;

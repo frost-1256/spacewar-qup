@@ -11,6 +11,7 @@ struct Window {
     void fence() { KeMemoryBarrier(); }
 };
 struct Dev {
+    bool passive;
     Power power;
     Window w[2];
     WDFINTERRUPT irq[2];
@@ -53,6 +54,8 @@ BOOLEAN isr(WDFINTERRUPT irq, ULONG) {
 void wake(WDFINTERRUPT irq, WDFOBJECT) { KeSetEvent(&get(WdfInterruptGetDevice(irq))->event, 0, FALSE); }
 NTSTATUS enter(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
     auto &d = *get(dev);
+    if (d.passive)
+        return STATUS_SUCCESS;
     auto &p = d.power;
     if (d.e.quarantine)
         return STATUS_DEVICE_HARDWARE_ERROR;
@@ -174,6 +177,8 @@ void internal(WDFQUEUE q, WDFREQUEST r, size_t, size_t, ULONG code) {
 }
 NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     auto &d = *get(dev);
+    if (d.passive)
+        return STATUS_SUCCESS;
     if (d.e.quarantine)
         return STATUS_DEVICE_HARDWARE_ERROR;
     for (auto &irq : d.irq) {
@@ -190,10 +195,12 @@ NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     return STATUS_SUCCESS;
 }
 NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST tr) {
+    auto &d = *get(dev);
+    if (d.passive)
+        return STATUS_SUCCESS;
     Resources rs{};
     if (!rs.check(dev, raw, tr, true))
         return STATUS_NOT_SUPPORTED;
-    auto &d = *get(dev);
     if (!d.power.open())
         return STATUS_INSUFFICIENT_RESOURCES;
     for (U k = 0; k < 2; k++) {
@@ -224,6 +231,13 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(st))
         return st;
     auto &d = *get(dev);
+    if (Resources::matchesQgp0(dev)) {
+        // DSDT I2C2 (_UID=2) lists \_SB.QGP0 in _DEP. Keep QGP0 started as a
+        // strictly passive zero-MMIO / zero-IRQ / zero-DMA ACPI dependency stub
+        // so Windows enumerates I2C2 while QGP0 hardware remains untouched.
+        d.passive = true;
+        return STATUS_SUCCESS;
+    }
     KeInitializeEvent(&d.event, SynchronizationEvent, FALSE);
     WDF_DMA_ENABLER_CONFIG cfg;
     WDF_DMA_ENABLER_CONFIG_INIT(&cfg, WdfDmaProfileScatterGather64Duplex, 8192);
