@@ -1,3 +1,4 @@
+#include "../core/pep_diag.h"
 // SPDX-License-Identifier: MIT
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -59,14 +60,27 @@ bool ctl(HANDLE h, DWORD code, void *input = nullptr, DWORD len = 0, void *out =
     trace(L"IOCTL %08lx failed %lu\n", code, GetLastError());
     return false;
 }
-bool info(HANDLE h, EPIUART_DIAG &d) {
+bool info(HANDLE h, EPIUART_DIAG &d, bool verify = false) {
+    PowerInfo s{};
+    if (ctl(h,QUP_POWER_INFO,nullptr,0,&s,sizeof(s)))
+        trace(L"pep_found=%u pep_registered=%u pep_status=%08X aeob_bytes=%u pofx_registered=%u pofx_status=%08X f0_active=%u pstate_idx=%u pstate_status=%08X\n",
+              s.pep_found,s.pep_registered,s.pep_status,s.aeob_bytes,s.pofx_registered,s.pofx_status,s.f0_active,s.pstate_idx,s.pstate_status);
     if (!ctl(h, IOCTL_EPIUART_DIAG, nullptr, 0, &d, sizeof(d)) || d.version != 1)
         return false;
     trace(L"0.%u baud=%u root_hz=%u clock=%u vote=%08X loop=%u TX=%llu RX=%llu irq=%llu overrun=%u "
             L"framing=%u parity=%u off=%u on=%u wake=%u queued=%u errors=%X\n",
             d.se, d.baud, d.root, d.clock, d.vote, d.loopback, d.tx, d.rx, d.irq, d.overrun, d.framing,
             d.parity, d.off, d.on, d.wakes, d.queued, d.errors);
-    return true;
+    EPIUART_REGS r{};
+    if (!ctl(h, IOCTL_EPIUART_REGS, nullptr, 0, &r, sizeof(r))) return !verify;
+    trace(L"cmd_rcgr=%08X cfg_rcgr=%08X m=%08X n=%08X d=%08X cbcr=%08X valid=%u "
+          L"ser_m_clk=%08X ser_s_clk=%08X m_irq_en=%08X s_irq_en=%08X rx_fifo_status=%08X\n"
+          L"trips=%u empty=%u lost=%u last_m=%08X last_s=%08X last_fifo=%08X\n",
+          r.cmd_rcgr,r.cfg_rcgr,r.m,r.n,r.d,r.cbcr,r.valid,r.ser_m_clk,r.ser_s_clk,r.m_irq_en,
+          r.s_irq_en,r.rx_fifo_status,r.trips,r.empty,r.lost,r.last_m,r.last_s,r.last_fifo);
+    if (!verify) return true;
+    const auto idx = d.baud == 115200 ? 0u : d.baud == 3000000 ? 4u : ~0u;
+    return s.f0_active && !s.pstate_status && s.pstate_idx == idx && epiUartRateMatches(r,d);
 }
 bool loop(HANDLE h, DWORD baud, DWORD bytes, bool program = true) {
     EPIUART_DIAG before = {}, after = {};
@@ -146,7 +160,7 @@ HANDLE openPort(const wchar_t *path, unsigned attempt) {
 }
 int wmain(int argc, wchar_t **argv) {
     if (argc < 3) {
-        trace(L"epiuart-test info|clock-cycle|loopback COM1 [--baud 115200|3000000|3200000] [--bytes "
+        trace(L"epiuart-test info|rate-check|clock-cycle|loopback COM1 [--baud 115200|3000000] [--bytes "
                 L"65536]\nstep-reopen COM1 | step-loopback COM1 | step-baud COM1 115200 | step-purge COM1 | step-txrx COM1 64\n");
         return 2;
     }
@@ -154,7 +168,8 @@ int wmain(int argc, wchar_t **argv) {
     const bool toggle = !wcscmp(argv[1], L"step-loopback"), speedOnly = !wcscmp(argv[1], L"step-baud");
     const bool purgeOnly = !wcscmp(argv[1], L"step-purge"), dataOnly = !wcscmp(argv[1], L"step-txrx");
     const bool reopen = !wcscmp(argv[1], L"step-reopen");
-    const bool step = reopen || toggle || speedOnly || purgeOnly || dataOnly;
+    const bool rates = !wcscmp(argv[1], L"rate-check");
+    const bool step = rates || reopen || toggle || speedOnly || purgeOnly || dataOnly;
     if (!step && !cycle && !show && wcscmp(argv[1], L"loopback"))
         return 2;
     DWORD baud = 0, bytes = 65536;
@@ -164,7 +179,7 @@ int wmain(int argc, wchar_t **argv) {
         if (argc == 4) {
             wchar_t *end = nullptr;
             DWORD n = wcstoul(argv[3], &end, 10);
-            if (*end || !n || n > 0xffffff || (speedOnly && (n < 110 || n > 3200000)))
+            if (*end || !n || n > 0xffffff || (speedOnly && (n < 110 || n > 3000000)))
                 return 2;
             if (speedOnly)
                 baud = n;
@@ -179,7 +194,7 @@ int wmain(int argc, wchar_t **argv) {
         DWORD v = wcstoul(argv[i + 1], &tail, 10);
         if (*tail || !v)
             return 2;
-        if (!wcscmp(argv[i], L"--baud") && (v == 115200 || v == 3000000 || v == 3200000))
+        if (!wcscmp(argv[i], L"--baud") && (v == 115200 || v == 3000000))
             baud = v;
         else if (!wcscmp(argv[i], L"--bytes") && v <= 0xffffff)
             bytes = v;
@@ -187,7 +202,7 @@ int wmain(int argc, wchar_t **argv) {
             return 2;
     }
     wchar_t path[1024];
-    if (reopen && _wcsicmp(argv[2], L"COM1"))
+    if ((reopen || rates) && _wcsicmp(argv[2], L"COM1"))
         return 2;
     if (swprintf_s(path, L"%ls%ls", !_wcsnicmp(argv[2], L"COM", 3) ? L"\\\\.\\" : L"", argv[2]) < 0)
         return 2;
@@ -216,7 +231,16 @@ int wmain(int argc, wchar_t **argv) {
             return 2;
         }
         DWORD enable = 1, disable = 0;
-        if (speedOnly || purgeOnly) {
+        if (rates) {
+            for (DWORD speed : {115200ul, 3000000ul, 115200ul}) {
+                trace(L"BEGIN rate-check %lu\n",speed);
+                if (!ctl(h, IOCTL_SERIAL_SET_BAUD_RATE, &speed, 4) ||
+                    !info(h, d, true) || d.baud != speed) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else if (speedOnly || purgeOnly) {
             DWORD purge = 15;
             trace(L"BEGIN %ls\n", argv[1]);
             ok = speedOnly ? ctl(h, IOCTL_SERIAL_SET_BAUD_RATE, &baud, 4)
@@ -238,7 +262,7 @@ int wmain(int argc, wchar_t **argv) {
                 bool restored = ctl(h, EPIUART_ON) && info(h, d) && d.clock && d.on > on && d.loopback;
                 ok = ok && restored && d.baud == prior && loop(h, prior, bytes, false);
             }
-            for (DWORD speed : {115200ul, 3000000ul, 3200000ul})
+            for (DWORD speed : {115200ul, 3000000ul})
                 if (ok && !step && !cycle && (!baud || baud == speed))
                     ok = loop(h, speed, bytes);
             trace(L"BEGIN loopback OFF\n");

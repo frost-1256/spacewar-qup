@@ -9,11 +9,7 @@ namespace {
 using namespace i2chw;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Device, context)
 void closeAll(Device &dev) {
-    for (U i = 0; i < 3; ++i)
-        if (dev.buses[i].voted && dev.votes.shared && dev.vote.p &&
-            dev.votes.change(dev.vote, qup::kAllowlistedSes[i].vote_mask, false))
-            dev.buses[i].voted = false;
-    dev.votes.close();
+    dev.power.close();
     dev.locks.close();
     dev.vote.close();
     dev.cores.close();
@@ -36,7 +32,7 @@ NTSTATUS releaseHardware(WDFDEVICE device, WDFCMRESLIST) {
 }
 NTSTATUS enterD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto &dev = *context(device);
-    bool ok = dev.locks.open() && dev.votes.open() && dev.vote.map(0x152000) && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
+    bool ok = dev.power.open() && dev.locks.open() && dev.vote.map() && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
               dev.ahb[1].map(0x118000);
     for (U i = 0; i < 3 && ok; i++) {
         auto &b = dev.buses[i];
@@ -55,7 +51,7 @@ void info(Device &dev, EPII2C_INFO &out) {
     out = {};
     out.abi_version = 1;
     out.driver_version[0] = 1;
-    out.driver_version[3] = 4;
+    out.driver_version[3] = 7;
     for (U i = 0; i < 3; i++) {
         auto &b = dev.buses[i];
         Guard g(b.lock);
@@ -79,6 +75,13 @@ void execute(Device &dev, Transfer &x, bool reset) {
     }
     auto &b = dev.buses[x.bus_id];
     Guard g(b.lock);
+    pep::Token pin(dev.power, qup::kAllowlistedSes[x.bus_id].wrapper);
+    if (!pin.held) {
+        x.result_code = EPII2C_CLOCK_FAIL;
+        ++b.stats.err;
+        b.stats.last_error = x.result_code;
+        return;
+    }
     Lease lease{dev, b, qup::kAllowlistedSes[x.bus_id], 1};
     Pace pace;
     Engine<Page, Lease, Pace> engine{b.se, lease, pace, b.quarantine};
@@ -110,6 +113,14 @@ void execute(Device &dev, Transfer &x, bool reset) {
 }
 void control(WDFQUEUE queue, WDFREQUEST req, size_t output, size_t input, ULONG code) {
     auto &dev = *context(WdfIoQueueGetDevice(queue));
+    if (code == QUP_POWER_INFO && !input && output == sizeof(PowerPair)) {
+        PowerPair *pair;
+        auto st = WdfRequestRetrieveOutputBuffer(req, output, (void **)&pair, nullptr);
+        if (NT_SUCCESS(st))
+            for (U i = 0; i < 2; ++i) dev.power.snapshot(i, pair->w[i]);
+        WdfRequestCompleteWithInformation(req, st, NT_SUCCESS(st) ? output : 0);
+        return;
+    }
     bool reset = code == IOCTL_EPII2C_RESET_BUS, get = code == IOCTL_EPII2C_GET_INFO;
     size_t size = get ? sizeof(EPII2C_INFO) : reset ? sizeof(EPII2C_RESET) : sizeof(Transfer);
     if ((!reset && !get && code != IOCTL_EPII2C_TRANSFER) || output != size ||

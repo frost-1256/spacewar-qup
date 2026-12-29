@@ -1,0 +1,62 @@
+; SPDX-License-Identifier: MIT
+; EpiGpi.inf - Independent open-source QUPv3 Gpi driver for Nothing Phone (1) "spacewar" (SM7325)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/29/2026,1.0.0.4
+CatalogFile = epigpi.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiGpi.sys = 1
+
+[DestinationDirs]
+EpiGpi.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiGpi, NTarm64.10.0...22000
+
+[EpiGpi.NTarm64.10.0...22000]
+%DeviceDesc% = EpiGpi_Device, ACPI\QCOM0A88
+
+[EpiGpi_Device.NT]
+CopyFiles = EpiGpi.CopyFiles
+
+[EpiGpi.CopyFiles]
+EpiGpi.sys
+
+[EpiGpi_Device.NT.HW]
+AddReg = EpiGpi.Power
+
+[EpiGpi.Power]
+HKR,WDF,WdfDirectedPowerTransitionEnable,0x00010001,0
+
+[EpiGpi_Device.NT.Services]
+AddService = EpiGpi, 0x00000002, EpiGpi.Service
+
+[EpiGpi.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+
+ServiceBinary = %13%\EpiGpi.sys
+
+[EpiGpi_Device.NT.Wdf]
+KmdfService = EpiGpi, EpiGpi.Wdf
+
+[EpiGpi.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) QUPv3 Gpi Install Disk"
+DeviceDesc   = "Nothing Phone (1) QUPv3 Gpi Controller"
+ServiceName  = "Nothing Phone (1) QUPv3 Gpi"
+

@@ -24,4 +24,15 @@ set "OUT=%ROOT%\build\test\geni_i2c_spb_test"
 if not exist "%OUT%" mkdir "%OUT%"
 cl /nologo /EHsc /W4 /WX /O2 /Zi /MT /fsanitize=address /std:c++17 /permissive- /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\geni_i2c_spb_test.exe" "%ROOT%\tests\geni_i2c_spb_test.cxx" || exit /b 1
 "%OUT%\geni_i2c_spb_test.exe" || exit /b 1
+set "OUT=%ROOT%\build\test\gpi_spi_test"
+if not exist "%OUT%" mkdir "%OUT%"
+cl /nologo /EHsc /W4 /WX /O2 /Zi /MT /fsanitize=address /std:c++17 /permissive- /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\gpi_spi_test.exe" "%ROOT%\tests\gpi_spi_test.cxx" || exit /b 1
+"%OUT%\gpi_spi_test.exe" || exit /b 1
+set "OUT=%ROOT%\build\test\pep_power_test"
+if not exist "%OUT%" mkdir "%OUT%"
+cl /nologo /EHsc /W4 /WX /O2 /Zi /MT /fsanitize=address /std:c++17 /permissive- /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\pep_power_test.exe" "%ROOT%\tests\pep_power_test.cxx" || exit /b 1
+"%OUT%\pep_power_test.exe" || exit /b 1
 echo HOST_TESTS_OK
+
+
+

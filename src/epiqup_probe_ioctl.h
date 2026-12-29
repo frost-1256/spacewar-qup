@@ -35,8 +35,7 @@
 #define IOCTL_EPIQUP_STAGE0B_SE_PROBE \
     CTL_CODE(FILE_DEVICE_EPIQUP_PROBE, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 
-// Stage 0B-1: Temporarily votes a single SE's GCC mask in 0x00152008, checks CBCR/CMD
-// wake-up, and restores added bits. ZERO QUP SE MMIO reads.
+// Reserved legacy ABI. Stage 2E rejects temporary votes with STATUS_NOT_SUPPORTED.
 #define IOCTL_EPIQUP_STAGE0B_VOTE_TEST \
     CTL_CODE(FILE_DEVICE_EPIQUP_PROBE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 

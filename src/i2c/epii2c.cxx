@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include "../core/geni_i2c.hxx"
+#include "../core/pep_print.hxx"
 using namespace geni;
 static const char *names[] = {"0.1", "0.2", "1.1"};
 static bool number(const char *s, U base, U &out) {
@@ -72,6 +73,7 @@ static bool info(HANDLE h) {
         printf("Info failed %lu\n", GetLastError());
         return false;
     }
+    printPower(h);
     auto p = v.driver_version;
     printf("EpiI2c %u.%u.%u.%u ABI %u\n", p[0], p[1], p[2], p[3], v.abi_version);
     for (U i = 0; i < 3; i++) {

@@ -4,6 +4,7 @@
 #pragma once
 #include "../epiuart_ioctl.h"
 #include "uart_stage.hxx"
+#include "pep_aeob.hxx"
 namespace uart {
 using U = uint32_t;
 using Byte = uint8_t;
@@ -22,7 +23,7 @@ struct Rate {
     U root, serial, m, n, d;
 };
 inline bool rate(U baud, Rate &out) {
-    if (baud < 110 || baud > 3200000)
+    if (baud < 110 || baud > 3000000)
         return false;
     U div = 1;
     if (baud <= 460800 && 460800 % baud == 0)
@@ -32,7 +33,8 @@ inline bool rate(U baud, Rate &out) {
     if (div > 4095)
         div = 4000;
     U root = baud * 16 * div;
-    for (; div <= 4095 && root <= 51200000; ++div, root = baud * 16 * div) {
+    for (; div <= 4095 && root <= 96000000; ++div, root = baud * 16 * div) {
+        if (pep::uartIndex(root) == ~0u) continue;
         U a = 300000000, b = root;
         while (b) {
             U t = a % b;
@@ -66,6 +68,28 @@ template <class Io> bool program(Io &gcc, U cmd, const Rate &a) {
         gcc.stall();
     }
     return false;
+}
+// The ISR masks before snapshotting. A stuck level must not produce an
+// unbounded ISR/DPC chain when no FIFO data can be consumed.
+struct IrqBudget {
+    U consecutive, trips;
+    uint64_t last;
+    bool allow(uint64_t ms, bool progress, bool valid) {
+        if (progress || ms - last > 2) consecutive = 0;
+        last = ms;
+        if (valid && (progress || ++consecutive < 32)) return true;
+        ++trips;
+        return false;
+    }
+};
+template<class Io> void snapshotSerial(Io &se, bool safe, EPIUART_REGS &r) {
+    r.valid = safe ? 1u : 0u;
+    if (!safe) return;
+    r.ser_m_clk = se.read(0x48);
+    r.ser_s_clk = se.read(0x4c);
+    r.m_irq_en = se.read(0x614);
+    r.s_irq_en = se.read(0x644);
+    r.rx_fifo_status = se.read(0x804);
 }
 struct Line {
     U baud, bits, stop, parity;
@@ -420,7 +444,7 @@ struct Port {
         clock.release(); // retain the first failure, even if unwind also fails
         return false;
     }
-    template <class Io> void drain(Io &se, U irq) {
+    template <class Io> bool drain(Io &se, U irq) {
         Byte lsr = Byte(((irq & 0x3000000) ? 2 : 0) | ((irq & 0x200) ? 4 : 0) | ((irq & 0x400) ? 8 : 0) |
                         ((irq & 0x800) ? 16 : 0));
         if (lsr)
@@ -446,7 +470,7 @@ struct Port {
         if (words > depth || ((s >> 31) && tail > 4)) {
             ++stats.overrun;
             fault(4);
-            return;
+            return false;
         }
         while (words) {
             U n = (words == 1 && (s >> 31) && tail) ? tail : 4;
@@ -471,6 +495,7 @@ struct Port {
         }
         stats.queued = count;
         flow(se);
+        return true;
     }
     template <class Io> U pop(Io &se, Byte *dst, U n) {
         if (n > count)

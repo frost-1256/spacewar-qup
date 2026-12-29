@@ -6,6 +6,7 @@
 #include <cwchar>
 #include "../epii2c_ioctl.h"
 #include "diag.h"
+#include "../core/pep_print.hxx"
 
 int wmain(int argc, wchar_t **argv) {
     bool info = argc == 2 && !wcscmp(argv[1], L"info");
@@ -28,6 +29,7 @@ int wmain(int argc, wchar_t **argv) {
     BOOL ok = DeviceIoControl(h, info ? SPB_INFO : SPB_TEST, info ? nullptr : &slot,
                               info ? 0 : sizeof(slot), info ? (void *)&state : (void *)&results,
                               size, &bytes, nullptr);
+    if (info && ok) printPower(h);
     DWORD error = GetLastError();
     CloseHandle(h);
     if (!ok || bytes != size) {
@@ -35,6 +37,7 @@ int wmain(int argc, wchar_t **argv) {
         return 1;
     }
     if (info) {
+        printf("EpiI2cSpb %u.0.0.%u\n", state.version[0], state.version[3]);
         for (unsigned i = 0; i < 2; ++i) {
             auto &s = state.bus[i];
             if (!s.present) {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "qup_geni_core.hxx"
+#include "geni_i2c.hxx"
 #include "vote_bank.hxx"
 #include "bus_lock.hxx"
+#include "power_lease.hxx"
 namespace i2chw {
 using namespace geni;
 struct Page {
@@ -25,15 +27,16 @@ struct Page {
 struct Bus {
     WDFWAITLOCK lock;
     Page se, pin[2];
-    bool quarantine, voted;
+    bool quarantine;
     uint64_t total;
     EPII2C_BUS_INFO stats;
 };
 struct Device {
+    pep::Bank power;
     WDFWAITLOCK lock;
-    qup::VoteBank votes;
+    qup::VotePage vote;
     qup::BusLock locks;
-    Page vote, cores, ahb[2];
+    Page cores, ahb[2];
     Bus buses[3];
 };
 
@@ -80,18 +83,17 @@ struct Lease {
             (void)bus.se.read(0xe1c);
         }
         if (switched && restore)
-            for (U i = 0; i < 2; i++)
+            for (U i = 0; i < 2; i++) {
                 bus.pin[i].write(0, saved[i]);
-        Guard g(dev.lock);
-        if (bus.voted && dev.votes.change(dev.vote, d.vote_mask, false))
-            bus.voted = false;
+                (void)bus.pin[i].read();
+            }
         dev.locks.release(d.global_se, token);
     }
     bool ready() {
         const auto &wrap = qup::kWrappers[d.wrapper];
         auto &page = dev.ahb[d.wrapper];
         U m = page.read(wrap.m_ahb_cbcr), s = page.read(wrap.s_ahb_cbcr);
-        return (dev.vote.read(8) & d.vote_mask) == d.vote_mask && (!(m >> 31) || (m & 2)) &&
+        return qup::wrapperReady(dev.vote, dev.cores, d.wrapper, d.vote_mask) && (!(m >> 31) || (m & 2)) &&
                (!(s >> 31) || (s & 2)) &&
                !((dev.cores.read(wrap.core_cbcr) | dev.cores.read(wrap.core_2x_cbcr) |
                   page.read(d.se_cbcr_off)) >>
@@ -105,22 +107,8 @@ struct Lease {
     bool acquire() {
         if (!dev.locks.acquire(d.global_se, token))
             return false;
-        {
-            Guard g(dev.lock);
-            // A timed-out release still owns its reference. Reuse it on retry.
-            if (!bus.voted && !dev.votes.change(dev.vote, d.vote_mask, true)) {
-                dev.locks.release(d.global_se, token);
-                return false;
-            }
-            bus.voted = true;
-        }
         for (U i = 0; i < 1000; i++) {
             KeStallExecutionProcessor(2);
-            if ((dev.vote.read(8) & d.vote_mask) != d.vote_mask) {
-                Guard g(dev.lock);
-                if (!dev.votes.reassert(dev.vote, d.vote_mask))
-                    break;
-            }
             if (ready()) {
                 KeStallExecutionProcessor(2);
                 if (ready())

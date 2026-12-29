@@ -24,28 +24,6 @@ inline bool valid(const Transfer &x) {
         return false;
     return targetAllowed(x.bus_id, x.addr7);
 }
-// Caller serializes both the bookkeeping and the VOTE2 read/modify/write.
-struct Votes {
-    U owned, refs[32];
-    U acquire(U current, U mask) {
-        for (U i = 0; i < 32; i++) {
-            U bit = 1u << i;
-            if ((mask & bit) && !refs[i]++ && !(current & bit))
-                owned |= bit; // only the first holder establishes ownership
-        }
-        return current | mask;
-    }
-    U release(U current, U mask) {
-        for (U i = 0; i < 32; i++) {
-            U bit = 1u << i;
-            if ((mask & bit) && refs[i] && !--refs[i]) {
-                current &= ~(owned & bit);
-                owned &= ~bit;
-            }
-        }
-        return current;
-    }
-};
 constexpr U done = 1, rxEvents = 3u << 26, txEvent = 1u << 30, fifoErrors = 0x03c00000;
 inline U error(U irq) {
     if (irq & 0x2000)

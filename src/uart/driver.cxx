@@ -5,9 +5,11 @@
 #include <ntstrsafe.h>
 #include <initguid.h>
 #include <ntddser.h>
+#include <devpkey.h>
 #include "../core/qup_geni_core.hxx"
 #include "../core/vote_bank.hxx"
 #include "../core/geni_uart.hxx"
+#include "../core/uart_pofx.hxx"
 namespace {
 using namespace uart;
 struct Page {
@@ -28,14 +30,14 @@ struct Page {
     void stall() { KeStallExecutionProcessor(1); }
 };
 struct Clocks {
-    Page vote, root, core, pin[4];
-    qup::VoteBank bank;
+    pep::Fx fx;
+    Page root, core, pin[4];
+    qup::VotePage vote;
     const qup::SeDescriptor *d;
-    bool voted;
     Stage failure;
     bool map(const qup::SeDescriptor &descriptor) {
         d = &descriptor;
-        if (!bank.open() || !vote.map(0x152000) || !root.map(0x117000) || !core.map(0x123000))
+        if (!vote.map() || !root.map(0x117000) || !core.map(0x123000))
             return false;
         for (U i = 0; i < d->pin_count; i++)
             if (!pin[i].map(qup::kTlmmBase + d->pins[i] * 4096u))
@@ -58,22 +60,20 @@ struct Clocks {
         return ok;
     }
     bool release() {
-        if (voted && !bank.change(vote, d->vote_mask, false))
-            return false;
-        voted = false;
+        fx.release();
         return true;
     }
     void close() {
         release();
+        fx.close();
         for (auto &p : pin)
             p.close();
         root.close();
         core.close();
         vote.close();
-        bank.close();
     }
     bool alive() {
-        if ((vote.read(8) & d->vote_mask) != d->vote_mask)
+        if (!fx.info.f0_active || !qup::wrapperReady(vote, core, 0, d->vote_mask))
             return false;
         U m = root.read(4), s = root.read(8);
         return (!(m >> 31) || (m & 2)) && (!(s >> 31) || (s & 2)) &&
@@ -82,16 +82,9 @@ struct Clocks {
     }
     bool acquire() {
         failure = Stage::VoteLock;
-        if (!voted && !bank.change(vote, d->vote_mask, true))
-            return false;
-        voted = true;
+        if (!fx.acquire()) return false;
         failure = Stage::ClockTimeout;
         for (U i = 0; i < 2000; ++i) {
-            if ((vote.read(8) & d->vote_mask) != d->vote_mask &&
-                !bank.reassert(vote, d->vote_mask)) {
-                failure = Stage::VoteRepair;
-                break;
-            }
             if (alive()) {
                 root.stall();
                 if (alive())
@@ -102,7 +95,16 @@ struct Clocks {
         release();
         return false;
     }
-    bool set(const Rate &a) { return program(root, d->se_cmd_rcgr_off, a); }
+    bool set(const Rate &a) {
+        if (!fx.set(a.root)) return false;
+        // PEP acknowledgement is not an RCG UPDATE completion barrier.
+        // Only poll GCC while the SE is masked and RX is stopped.
+        for (U i = 0; i < 200; ++i) {
+            if (alive()) return true;
+            root.stall();
+        }
+        return false;
+    }
 };
 struct Pending {
     WDFREQUEST req;
@@ -130,6 +132,9 @@ struct Device {
     SERIAL_HANDFLOW hand;
     ULONG modem;
     U mi, si;
+    IrqBudget budget;
+    EPIUART_REGS history;
+    bool pendingIrq;
     bool accept, handoff, moving, link, opened, resume, paused, failed;
     volatile LONG wakeCount;
 };
@@ -242,26 +247,35 @@ BOOLEAN isr(WDFINTERRUPT irq, ULONG) {
     // A delayed GIC delivery must not race the final VOTE2 release.
     if (d.handoff)
         return TRUE;
-    if (!d.clocks.alive())
-        return FALSE;
+    if (!d.clocks.alive()) {
+        // No SE access with a missing parent. Queue only one outstanding fault.
+        ++d.history.lost;
+        if (d.accept && !d.pendingIrq) {
+            d.pendingIrq = true;
+            WdfInterruptQueueDpcForIsr(irq);
+        }
+        return TRUE;
+    }
     if (!d.accept) {
         // The GSI is exclusive. Acknowledge even if the inherited source is
         // disabled locally. Do not queue work for a closed port.
         Port::ackIdle(d.se);
         return TRUE;
     }
-    U m = d.se.read(0x610) & d.se.read(0x614), s = d.se.read(0x640) & d.se.read(0x644);
-    if (!(m | s)) {
-        // DMA is not routed. A delayed delivery must not discard new events.
-        return TRUE;
-    }
     d.se.write(0xe1c, 0);
+    (void)d.se.read(0xe1c);
+    U m = d.se.read(0x610) & d.se.read(0x614), s = d.se.read(0x640) & d.se.read(0x644);
+    d.pendingIrq = true;
+    d.history.last_m = m;
+    d.history.last_s = s;
+    if (!(m | s)) ++d.history.empty;
     d.mi |= m;
     d.si |= s;
     if (s)
         d.se.write(0x648, s);
     if (m)
         d.se.write(0x618, m);
+    (void)d.se.read(0xe1c);
     WdfInterruptQueueDpcForIsr(irq);
     return TRUE;
 }
@@ -292,6 +306,10 @@ void pump(Device &d) {
             if ((r.req && (r.end || (r.pos && r.interval))) || (d.counter.req && d.counter.end))
                 WdfTimerStart(d.timer, WDF_REL_TIMEOUT_IN_MS(2));
         } else if (!d.clocks.alive()) {
+            WdfInterruptAcquireLock(d.irq);
+            d.accept = false;
+            d.pendingIrq = false;
+            WdfInterruptReleaseLock(d.irq);
             d.failed = true;
             d.single = false;
             done.finish(d.write, STATUS_DEVICE_POWER_FAILURE, 0);
@@ -301,12 +319,15 @@ void pump(Device &d) {
         } else {
             WdfInterruptAcquireLock(d.irq);
             U m = d.mi, s = d.si;
+            const bool delivered = d.pendingIrq;
+            d.pendingIrq = false;
             d.mi = d.si = 0;
             WdfInterruptReleaseLock(d.irq);
-            if (m | s)
-                ++p.stats.irq;
-            if (s || (se.read(0x804) & 0x1ffffff))
-                p.drain(se, s);
+            if (delivered) ++p.stats.irq;
+            const auto priorRx = p.stats.rx, priorTx = p.stats.tx;
+            const U priorPos = d.write.pos;
+            d.history.last_fifo = se.read(0x804);
+            bool valid = !(s || (d.history.last_fifo & 0x1ffffff)) || p.drain(se, s);
             p.cts(se);
             auto t = now();
             auto &w = d.write;
@@ -367,11 +388,26 @@ void pump(Device &d) {
                 *reinterpret_cast<ULONG *>(d.wait.buf) = p.take();
                 done.finish(d.wait, STATUS_SUCCESS, 4);
             }
-            if (m | s) {
+            const bool progress = priorRx != p.stats.rx || priorTx != p.stats.tx || priorPos != w.pos;
+            if (delivered || !valid) {
+                const bool permit = d.budget.allow(t, progress, valid);
                 WdfInterruptAcquireLock(d.irq);
-                if (d.accept && !d.failed && d.clocks.alive())
+                const bool live = d.clocks.alive();
+                if (!permit || !live || d.failed) {
+                    d.accept = false;
+                    d.failed = true;
+                    d.single = false;
+                    if (live) Port::silence(se);
+                } else if (d.accept && !d.pendingIrq) {
                     se.write(0xe1c, pioIrqs);
+                }
                 WdfInterruptReleaseLock(d.irq);
+                if (d.failed) {
+                    done.finish(d.write, STATUS_IO_DEVICE_ERROR, 0);
+                    done.finish(d.read, STATUS_IO_DEVICE_ERROR, 0);
+                    done.finish(d.wait, STATUS_IO_DEVICE_ERROR, 0);
+                    done.finish(d.counter, STATUS_IO_DEVICE_ERROR, 0);
+                }
             }
             if (d.write.req || d.read.req || d.wait.req || d.counter.req || d.single)
                 WdfTimerStart(d.timer, WDF_REL_TIMEOUT_IN_MS(2));
@@ -449,6 +485,8 @@ NTSTATUS switchPort(Device &d, U state, const Line *line = nullptr, int loop = -
         (void)d.se.read(0xe1c);
     }
     d.mi = d.si = 0;
+    d.pendingIrq = false;
+    d.budget.consecutive = 0;
     d.handoff = true;
     WdfInterruptReleaseLock(d.irq);
     auto &p = d.port;
@@ -540,7 +578,7 @@ NTSTATUS control(Device &d, WDFREQUEST r, ULONG code, size_t &count, Done &done)
         return switchPort(d, 1, nullptr, int(v));
     case IOCTL_SERIAL_SET_BAUD_RATE: {
         Rate a = {};
-        if (!input(r, v) || !rate(v, a))
+        if (!input(r, v) || !rate(v, a) || pep::uartIndex(a.root) == ~0u)
             return STATUS_INVALID_PARAMETER;
         line.baud = v;
         return switchPort(d, 1, &line);
@@ -610,9 +648,26 @@ NTSTATUS control(Device &d, WDFREQUEST r, ULONG code, size_t &count, Done &done)
     }
     }
     Guard lock(d);
-    if (s.clock && code != IOCTL_EPIUART_DIAG && !d.clocks.alive())
+    if (s.clock && code != IOCTL_EPIUART_DIAG && code != QUP_POWER_INFO && code != IOCTL_EPIUART_REGS && !d.clocks.alive())
         return STATUS_DEVICE_POWER_FAILURE;
     switch (code) {
+    case IOCTL_EPIUART_REGS: {
+        auto &c = d.clocks;
+        WdfInterruptAcquireLock(d.irq);
+        auto regs = d.history;
+        regs.trips = d.budget.trips;
+        const U cmd = c.d->se_cmd_rcgr_off;
+        regs.cmd_rcgr = c.root.read(cmd);
+        regs.cfg_rcgr = c.root.read(cmd + 4);
+        regs.m = c.root.read(cmd + 8);
+        regs.n = c.root.read(cmd + 12);
+        regs.d = c.root.read(cmd + 16);
+        regs.cbcr = c.root.read(c.d->se_cbcr_off);
+        snapshotSerial(d.se, !d.moving && s.clock && c.alive(), regs);
+        WdfInterruptReleaseLock(d.irq);
+        return output(r, regs, count);
+    }
+    case QUP_POWER_INFO: return output(r, d.clocks.fx.info, count);
     case IOCTL_EPIUART_DIAG: {
         auto diag = s;
         diag.vote = d.clocks.vote.read(8);
@@ -922,7 +977,10 @@ NTSTATUS enterPreIrq(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     d.mi = d.si = 0;
     d.port.stats.clock = 0;
     d.port.state = 16;
-    return d.port.prepareSilent(d.se, d.clocks) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    d.clocks.fx.enter();
+    if (d.port.prepareSilent(d.se, d.clocks)) return STATUS_SUCCESS;
+    d.clocks.fx.exit();
+    return STATUS_DEVICE_NOT_READY;
 }
 NTSTATUS disableIrq(WDFINTERRUPT irq, WDFDEVICE device) {
     UNREFERENCED_PARAMETER(irq);
@@ -944,6 +1002,10 @@ NTSTATUS leave(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     d.resume = false;
     WdfTimerStop(d.timer, TRUE);
     return switchPort(d, 16);
+}
+NTSTATUS poweredOff(WDFDEVICE device,WDF_POWER_DEVICE_STATE) {
+    context(device)->clocks.fx.exit();
+    return STATUS_SUCCESS;
 }
 NTSTATUS release(WDFDEVICE device, WDFCMRESLIST) {
     auto &d = *context(device);
@@ -1025,6 +1087,10 @@ NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
         WdfCmResourceListGetDescriptor(raw, irq)->u.Interrupt.Vector != desc->gsi)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     d.moving = false;
+    if (d.clocks.fx.node != (desc->local_se == 7 ? pep::Node::UAR8 : pep::Node::UARD))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    auto pepStatus = d.clocks.fx.setup(device);
+    if (!NT_SUCCESS(pepStatus)) return pepStatus;
     d.port.init(desc->local_se == 7);
     d.hand.ControlHandShake = d.port.line.flow ? SERIAL_CTS_HANDSHAKE : 0;
     d.hand.FlowReplace = d.port.line.flow ? SERIAL_RTS_HANDSHAKE : SERIAL_RTS_CONTROL;
@@ -1087,6 +1153,7 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     power.EvtDeviceD0Entry = enterPreIrq;
     power.EvtDeviceD0EntryPostInterruptsEnabled = enter;
     power.EvtDeviceD0ExitPreInterruptsDisabled = leave;
+    power.EvtDeviceD0Exit = poweredOff;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &power);
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, Device);
@@ -1096,6 +1163,20 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(status))
         return status;
     auto &d = *context(device);
+    WDF_DEVICE_PROPERTY_DATA prop;
+    WDF_DEVICE_PROPERTY_DATA_INIT(&prop, &DEVPKEY_Device_InstanceId);
+    WCHAR id[128]{};
+    ULONG bytes = 0;
+    DEVPROPTYPE type = 0;
+    status = WdfDeviceQueryPropertyEx(device, &prop, sizeof(id), id, &bytes, &type);
+    if (!NT_SUCCESS(status) || type != DEVPROP_TYPE_STRING || bytes < 2 || bytes > sizeof(id) ||
+        bytes % sizeof(WCHAR) || id[bytes / 2 - 1]) return STATUS_NOT_SUPPORTED;
+    auto &fx = d.clocks.fx;
+    if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\6")) fx.node = pep::Node::UARD;
+    else if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\8")) fx.node = pep::Node::UAR8;
+    else return STATUS_NOT_SUPPORTED;
+    status = pep::registerNode(device, fx.node, fx.info);
+    if (!NT_SUCCESS(status)) return status;
     KeInitializeSpinLock(&d.spin);
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = device;

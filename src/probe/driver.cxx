@@ -28,20 +28,20 @@ public:
     RoIoMap(const RoIoMap&) = delete;
     RoIoMap& operator=(const RoIoMap&) = delete;
 
-    bool Map(uint64_t phys_aligned, SIZE_T len, bool writable = false) noexcept {
+    bool Map(uint64_t phys_aligned, SIZE_T len) noexcept {
         Reset();
         if ((phys_aligned & (qup::kPageSize - 1U)) != 0ULL || len == 0 || (len & (qup::kPageSize - 1U)) != 0) {
             return false;
         }
         PHYSICAL_ADDRESS pa{};
         pa.QuadPart = static_cast<LONGLONG>(phys_aligned);
-        const ULONG prot = writable ? (PAGE_READWRITE | PAGE_NOCACHE) : (PAGE_READONLY | PAGE_NOCACHE);
+        const ULONG prot = (PAGE_READONLY | PAGE_NOCACHE);
         base_ = MmMapIoSpaceEx(pa, len, prot);
         if (base_ == nullptr) {
             return false;
         }
         len_ = len;
-        writable_ = writable;
+
         return true;
     }
 
@@ -50,7 +50,7 @@ public:
             MmUnmapIoSpace(base_, len_);
             base_ = nullptr;
             len_ = 0;
-            writable_ = false;
+
         }
     }
 
@@ -62,20 +62,10 @@ public:
         return static_cast<uint32_t>(READ_REGISTER_ULONG(reg));
     }
 
-    bool Write32(uint32_t off, uint32_t val) const noexcept {
-        if (!writable_ || base_ == nullptr || (off & 3U) != 0U || static_cast<SIZE_T>(off) + sizeof(uint32_t) > len_) {
-            return false;
-        }
-        auto* reg = reinterpret_cast<volatile ULONG*>(static_cast<uint8_t*>(base_) + off);
-        WRITE_REGISTER_ULONG(reg, static_cast<ULONG>(val));
-        KeMemoryBarrier();
-        return true;
-    }
-
 private:
     PVOID base_ = nullptr;
     SIZE_T len_ = 0;
-    bool writable_ = false;
+
 };
 
 struct GccPages {
@@ -84,11 +74,11 @@ struct GccPages {
     RoIoMap qup1;   // 0x00118000 (wrapper1 AHB + QUP1 SE CBCR/RCG)
     RoIoMap cores;  // 0x00123000 (wrapper0/1 core & core-2x CBCR)
 
-    bool MapAll(bool vote_writable = false) noexcept {
-        return vote.Map(qup::kGccBase + 0x00052000ULL, qup::kPageSize, vote_writable) &&
-               qup0.Map(qup::kGccBase + 0x00017000ULL, qup::kPageSize, false) &&
-               qup1.Map(qup::kGccBase + 0x00018000ULL, qup::kPageSize, false) &&
-               cores.Map(qup::kGccBase + 0x00023000ULL, qup::kPageSize, false);
+    bool MapAll() noexcept {
+        return vote.Map(qup::kGccBase + 0x00052000ULL, qup::kPageSize) &&
+               qup0.Map(qup::kGccBase + 0x00017000ULL, qup::kPageSize) &&
+               qup1.Map(qup::kGccBase + 0x00018000ULL, qup::kPageSize) &&
+               cores.Map(qup::kGccBase + 0x00023000ULL, qup::kPageSize);
     }
 
     const RoIoMap& SePage(uint32_t wrapper) const noexcept {
@@ -219,108 +209,9 @@ NTSTATUS HandleStage0A(EPIQUP_STAGE0A_OUT& out) noexcept {
     return STATUS_SUCCESS;
 }
 
-struct ScopedTempVote {
-    const RoIoMap* vote_page = nullptr;
-    uint32_t before = 0U;
-    uint32_t added = 0U;
-
-    bool Acquire(const RoIoMap& vp, uint32_t mask) noexcept {
-        vote_page = &vp;
-        before = vp.Read32(0x008U);
-        added = mask & ~before;
-        if (added != 0U) {
-            if (!vp.Write32(0x008U, before | added)) {
-                added = 0U;
-                return false;
-            }
-        }
-        return true;
-    }
-
-    void Release() noexcept {
-        if (vote_page != nullptr && added != 0U) {
-            const uint32_t cur = vote_page->Read32(0x008U);
-            (void)vote_page->Write32(0x008U, cur & ~added);
-            added = 0U;
-        }
-    }
-
-    ~ScopedTempVote() noexcept { Release(); }
-};
-
-NTSTATUS HandleStage0BVoteTest(const EPIQUP_STAGE0B_IN& in, EPIQUP_VOTE_TEST_OUT& out) noexcept {
-    RtlZeroMemory(&out, sizeof(out));
-    out.abi_version = EPIQUP_PROBE_ABI_VERSION;
-    out.struct_size = sizeof(out);
-    out.se_slot     = in.se_slot;
-
-    if (in.abi_version != EPIQUP_PROBE_ABI_VERSION ||
-        (in.flags & (EPIQUP_FLAG_CONFIRM_READ | EPIQUP_FLAG_TEMP_VOTE)) !=
-        (EPIQUP_FLAG_CONFIRM_READ | EPIQUP_FLAG_TEMP_VOTE)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    const qup::SeDescriptor* desc = qup::FindSe(in.se_slot);
-    if (desc == nullptr || !qup::IsAllowedSePhys(desc->se_phys)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (desc->shared != 0U && (in.flags & EPIQUP_FLAG_ALLOW_SHARED) == 0U) {
-        return STATUS_ACCESS_DENIED;
-    }
-
-    out.vote_mask = desc->vote_mask;
-
-    GccPages gcc;
-    if (!gcc.MapAll(/*vote_writable=*/true)) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    ScopedTempVote tv;
-    if (!tv.Acquire(gcc.vote, desc->vote_mask)) {
-        return STATUS_UNSUCCESSFUL;
-    }
-    out.vote2_before = tv.before;
-    out.vote2_added  = tv.added;
-
-    uint32_t polls = 0U;
-    uint32_t gate = 0xFFFFFFFFU;
-    qup::WrapperCbcrSample w_s2{};
-    qup::SeRcgSample se_s2{};
-    uint32_t v2_during = 0U;
-    const bool allow_hwcg = (in.flags & EPIQUP_FLAG_ALLOW_HWCG_AHB) != 0U;
-
-    for (polls = 1U; polls <= 100U; ++polls) {
-        KeStallExecutionProcessor(50U);
-        const uint32_t v1 = gcc.vote.Read32(0x008U);
-        const auto w1 = gcc.ReadWrapper(desc->wrapper);
-        const auto s1 = gcc.ReadSe(*desc);
-        KeStallExecutionProcessor(20U);
-        v2_during = gcc.vote.Read32(0x008U);
-        w_s2 = gcc.ReadWrapper(desc->wrapper);
-        se_s2 = gcc.ReadSe(*desc);
-        gate = qup::EvaluateStage0AGates(*desc, v1, v2_during, w1, w_s2, s1, se_s2);
-        if (qup::Stage0BAllowed(gate, allow_hwcg)) {
-            break;
-        }
-    }
-
-    out.vote2_during      = v2_during;
-    out.polls_taken       = polls;
-    out.gate_flags_during = gate;
-    out.m_ahb_during      = w_s2.m_ahb;
-    out.s_ahb_during      = w_s2.s_ahb;
-    out.core_during       = w_s2.core;
-    out.core_2x_during    = w_s2.core_2x;
-    out.se_cbcr_during    = se_s2.se_cbcr;
-    out.cmd_during        = se_s2.cmd;
-    out.cfg_during        = se_s2.cfg;
-    out.dfs_status_during = se_s2.dfs_status;
-    out.decoded_rate_hz   = qup::DecodeSeRateHz(se_s2);
-
-    tv.Release();
-    KeStallExecutionProcessor(50U);
-    out.vote2_after = gcc.vote.Read32(0x008U);
-    return STATUS_SUCCESS;
+// The legacy write-capable probe ABI is intentionally retired.
+NTSTATUS HandleStage0BVoteTest(const EPIQUP_STAGE0B_IN&, EPIQUP_VOTE_TEST_OUT&) noexcept {
+    return STATUS_NOT_SUPPORTED;
 }
 
 NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noexcept {
@@ -347,25 +238,14 @@ NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noe
     const bool use_temp_vote = (in.flags & EPIQUP_FLAG_TEMP_VOTE) != 0U;
     const bool allow_hwcg_ahb = (in.flags & EPIQUP_FLAG_ALLOW_HWCG_AHB) != 0U;
 
+    if (use_temp_vote) return STATUS_NOT_SUPPORTED;
     GccPages gcc;
-    if (!gcc.MapAll(/*vote_writable=*/use_temp_vote)) {
+    if (!gcc.MapAll()) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ScopedTempVote tv;
-    if (use_temp_vote) {
-        if (!tv.Acquire(gcc.vote, desc->vote_mask)) {
-            return STATUS_UNSUCCESSFUL;
-        }
-    }
-
-    // Re-verify full Stage 0A gate immediately before any SE MMIO read.
-    const uint32_t max_tries = use_temp_vote ? 100U : 1U;
     uint32_t vote2_s2 = 0U;
-    for (uint32_t attempt = 0U; attempt < max_tries; ++attempt) {
-        if (use_temp_vote) {
-            KeStallExecutionProcessor(50U);
-        }
+    {
         const uint32_t vote2_s1 = gcc.vote.Read32(0x008U);
         const qup::WrapperCbcrSample w_s1 = gcc.ReadWrapper(desc->wrapper);
         const qup::SeRcgSample se_s1 = gcc.ReadSe(*desc);
@@ -376,20 +256,19 @@ NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noe
 
         out.vote2_before = vote2_s2;
         out.gate_flags = qup::EvaluateStage0AGates(*desc, vote2_s1, vote2_s2, w_s1, w_s2, se_s1, se_s2);
-        if (qup::Stage0BAllowed(out.gate_flags, allow_hwcg_ahb)) {
-            break;
-        }
     }
 
-    if (!qup::Stage0BAllowed(out.gate_flags, allow_hwcg_ahb)) {
-        tv.Release();
+    const uint32_t root = desc->wrapper ? 0x144U : 0x00cU;
+    if ((gcc.cores.Read32(root) & 0x80000001U) ||
+        !qup::Stage0BAllowed(out.gate_flags, allow_hwcg_ahb)) {
+
         out.vote2_after = gcc.vote.Read32(0x008U);
         return STATUS_SUCCESS; // Returned cleanly with se_mmio_read_done == 0 and gate_flags populated
     }
 
     RoIoMap se_map;
-    if (!se_map.Map(desc->se_phys, qup::kSeRegionSize, false)) {
-        tv.Release();
+    if (!se_map.Map(desc->se_phys, qup::kSeRegionSize)) {
+
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -412,7 +291,7 @@ NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noe
     }
 
     se_map.Reset();
-    tv.Release();
+
     out.vote2_after = gcc.vote.Read32(0x008U);
     return STATUS_SUCCESS;
 }

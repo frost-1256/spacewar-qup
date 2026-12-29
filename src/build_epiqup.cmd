@@ -27,12 +27,15 @@ call :package probe EpiQupProbe epiqup-probe epiqup_probe epiqupprobe || exit /b
 call :package i2c EpiI2c epii2c epii2c epii2c || exit /b 1
 call :package uart EpiUart epiuart-test epiuart_test epiuart || exit /b 1
 call :package i2c_spb EpiI2cSpb epii2c-spb-test epii2c_spb_test epii2cspb || exit /b 1
+call :package gpi EpiGpi unused unused epigpi || exit /b 1
+call :package spi EpiSpi epispi-test epispi_test epispi || exit /b 1
 echo BUILD_OK
 exit /b 0
 
 :package
 set "SPBLIB="
 if /i "%~1"=="i2c_spb" set "SPBLIB=spbcxstubs.lib"
+if /i "%~1"=="spi" set "SPBLIB=spbcxstubs.lib"
 set "OUT=%ROOT%\build\%~1"
 set "OBJ=%ROOT%\build\obj"
 set "PKG=%OBJ%\package_%~1"
@@ -54,6 +57,7 @@ echo [1/6] compile and link %~2.sys
  "%KIT%\Lib\wdf\kmdf\arm64\%WDF%\WdfLdr.lib" "%KIT%\Lib\wdf\kmdf\arm64\%WDF%\WdfDriverEntry.lib" ^
  /LIBPATH:"%KIT%\Lib\%VER%\km\arm64\spb\1.1" %SPBLIB% wdmsec.lib ntoskrnl.lib hal.lib "%KIT%\Lib\%VER%\um\arm64\arm64rt.lib" BufferOverflowFastFailK.lib || exit /b 1
 
+if "%~1"=="gpi" goto no_cli
 echo [2/6] compile and link %~3.exe
 "%BIN%\cl.exe" %COMMON% /EHsc /MT /external:I "%VC%\include" /external:I "%KIT%\Include\%VER%\ucrt" /external:I "%KIT%\Include\%VER%\um" ^
  /external:I "%KIT%\Include\%VER%\shared" /Fo"%OBJ%\%~1_cli.obj" /Fd"%OBJ%\%~4_cl.pdb" "%SRC%%~1\%~4.cxx" || exit /b 1
@@ -61,13 +65,14 @@ echo [2/6] compile and link %~3.exe
  /PDB:"%OBJ%\%~3.pdb" /OUT:"%ROOT%\build\%~3.exe" "%OBJ%\%~1_cli.obj" /LIBPATH:"%VC%\lib\arm64" ^
  /LIBPATH:"%KIT%\Lib\%VER%\ucrt\arm64" /LIBPATH:"%KIT%\Lib\%VER%\um\arm64" kernel32.lib || exit /b 1
 
+:no_cli
 echo [3/6] no floating-point arithmetic in %~2.sys
 "%BIN%\dumpbin.exe" /nologo /disasm:nobytes "%PKG%\%~2.sys" > "%OBJ%\%~2.asm" || exit /b 1
 python "%ROOT%\tests\check_no_fp.py" "%OBJ%\%~2.asm" || exit /b 1
 
 echo [4/6] sign and check %~2.inf
 "%SIGNTOOL%" sign /fd SHA256 /s My /sha1 %CERT% "%PKG%\%~2.sys" || exit /b 1
-"%SIGNTOOL%" sign /fd SHA256 /s My /sha1 %CERT% "%ROOT%\build\%~3.exe" || exit /b 1
+if not "%~1"=="gpi" "%SIGNTOOL%" sign /fd SHA256 /s My /sha1 %CERT% "%ROOT%\build\%~3.exe" || exit /b 1
 copy /y "%SRC%%~1\%~2.inf" "%PKG%\%~2.inf" >nul || exit /b 1
 "%INFVERIF%" /w /v "%PKG%\%~2.inf" || exit /b 1
 

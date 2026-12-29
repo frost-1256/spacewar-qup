@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../src/core/geni_uart.hxx"
 #include "../src/core/geni_i2c.hxx"
-#include "../src/core/vote_bank.hxx"
+#include "legacy_vote_model.hxx"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -117,8 +117,8 @@ void clocks() {
     };
     for (auto c :
          {R{115200, 7372800, 65, 384, 0xc476, 0xc2f6}, R{921600, 14745600, 17, 768, 0xc5f6, 0xc2f6},
-          R{1000000, 16000000, 17, 4, 0xffb8, 0xffb4}, R{2000000, 32000000, 17, 8, 0xffbc, 0xffb4},
-          R{3000000, 48000000, 17, 4, 0xffea, 0xffe6}, R{3200000, 51200000, 17, 64, 0xfec8, 0xfe88}}) {
+          R{1000000, 32000000, 33, 8, 0xffbc, 0xffb4}, R{2000000, 32000000, 17, 8, 0xffbc, 0xffb4},
+          R{3000000, 48000000, 17, 4, 0xffea, 0xffe6}}) {
         Model f;
         Port p = {};
         p.init(true);
@@ -127,14 +127,30 @@ void clocks() {
         assert(f.read(4) == 0x102601 && f.read(8) == c.m && f.read(12) == c.n && f.read(16) == c.d);
         assert(f.read(0x48) == c.div && f.read(0x4c) == c.div && p.stats.root == c.hz);
         assert(p.stats.root == c.baud * 16 * (c.div >> 4));
+        EPIUART_REGS regs{};
+        snapshotSerial(f,true,regs);
+        regs.cfg_rcgr=f.read(4);
+        regs.m=c.m; regs.n=c.n; regs.d=c.d;
+        assert(epiUartRateMatches(regs,p.stats));
+        regs.cmd_rcgr=1;
+        assert(!epiUartRateMatches(regs,p.stats));
+        regs.cmd_rcgr=0;
+        ++regs.m;
+        assert(!epiUartRateMatches(regs,p.stats));
+        --regs.m;
+        regs.ser_s_clk=0;
+        assert(!epiUartRateMatches(regs,p.stats));
         assert(f.read(0x260) == 0x4380e && f.read(0x288) == 0xc3e0e && !(f.read(0x25c) & 2));
     }
-    for (U b : {110, 300, 1200, 2400, 9600, 19200, 38400, 57600, 230400, 460800, 1500000, 2500000}) {
+    for (U b : {300, 1200, 2400, 9600, 19200, 38400, 57600, 230400, 460800, 1500000, 2500000}) {
         Rate a = {};
         assert(rate(b, a) && a.root == b * 16 * (a.serial >> 4));
     }
     Rate invalid = {};
-    assert(!rate(0, invalid) && !rate(3200001, invalid));
+    assert(!rate(0, invalid) && !rate(110, invalid) && !rate(3200000, invalid) &&
+           !rate(3200001, invalid));
+    // Even below 3M, 102.4 MHz / (16 * 4) must not slip through.
+    assert(!rate(1600000, invalid));
     Model f;
     f.stuck = true;
     assert(rate(115200, invalid) && !program(f, 0, invalid));
@@ -258,6 +274,10 @@ void lineControl() {
         assert(p.reconfigure(f, f, next, 0) && p.stats.baud == 3000000 && f.vote == f.mask &&
                p.stats.off == 0);
         next.baud = 3200000;
+        const U writes = f.writes;
+        assert(!p.reconfigure(f, f, next, 0) && f.writes == writes && p.stats.clock &&
+               p.stats.baud == 3000000 && f.active);
+        next.baud = 115200;
         f.badRate = true;
         assert(!p.reconfigure(f, f, next, 0) && !f.vote && !f.active && !p.stats.clock);
         assert(p.line.baud == 3000000);
@@ -460,7 +480,31 @@ void reopen() {
         assert(!p.power(f, f, 1) && p.stage == reason && !f.vote && !f.active && !p.stats.clock);
     }
 }
+static void storm() {
+    IrqBudget b{};
+    for (U i=0; i<31; ++i) assert(b.allow(1,false,true));
+    assert(!b.allow(1,false,true) && b.trips==1);
+    assert(b.allow(5,false,true));
+    for(U i=0; i<65536; ++i) assert(b.allow(6,true,true));
+    assert(!b.allow(6,true,false) && b.trips==2);
+    Model f{};
+    EPIUART_REGS r{};
+    f.requireVote=true;
+    snapshotSerial(f,false,r);
+    assert(!r.valid);
+    f.vote=f.mask;
+    Port p{};
+    p.depth=16;
+    f.rxWords=17;
+    assert(!p.drain(f,0) && f.rxWords==17);
+    f.rxWords=1; f.tail=7;
+    assert(!p.drain(f,0) && f.rxWords==1);
+    f.reg[0x48/4]=17;
+    snapshotSerial(f,true,r);
+    assert(r.valid && r.ser_m_clk==17 && r.rx_fifo_status==0xf0000001 && f.rxWords==1);
+}
 int main() {
+    storm();
     reopen();
     loopbackDelta();
     takeover();

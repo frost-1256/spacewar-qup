@@ -112,52 +112,7 @@ int RunStage0A(HANDLE h) {
     return 0;
 }
 
-int RunVoteTest(HANDLE h, const char* se_name, bool allow_hwcg_ahb, bool allow_shared) {
-    uint32_t slot = 0xFFFFFFFFU;
-    for (uint32_t i = 0U; i < qup::kSeCount; ++i) {
-        if (strcmp(qup::kAllowlistedSes[i].name, se_name) == 0) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == 0xFFFFFFFFU) {
-        printf("Unknown or disallowed SE '%s'.\n", se_name);
-        return 1;
-    }
-
-    EPIQUP_STAGE0B_IN in{};
-    in.abi_version = EPIQUP_PROBE_ABI_VERSION;
-    in.se_slot     = slot;
-    in.flags       = EPIQUP_FLAG_CONFIRM_READ | EPIQUP_FLAG_TEMP_VOTE |
-                     (allow_hwcg_ahb ? EPIQUP_FLAG_ALLOW_HWCG_AHB : 0U) |
-                     (allow_shared ? EPIQUP_FLAG_ALLOW_SHARED : 0U);
-
-    EPIQUP_VOTE_TEST_OUT out{};
-    DWORD returned = 0;
-    if (!DeviceIoControl(h, IOCTL_EPIQUP_STAGE0B_VOTE_TEST, &in, sizeof(in), &out, sizeof(out), &returned, nullptr)) {
-        printf("IOCTL_EPIQUP_STAGE0B_VOTE_TEST failed: GetLastError=%lu\n", GetLastError());
-        return 1;
-    }
-
-    const auto& d = qup::kAllowlistedSes[slot];
-    printf("=== Stage 0B-1 Vote Test: SE %s (mask=0x%08X, ZERO SE MMIO reads) ===\n", d.name, out.vote_mask);
-    printf("VOTE2: before=0x%08X  added=0x%08X  during=0x%08X  after=0x%08X  polls=%u\n",
-           out.vote2_before, out.vote2_added, out.vote2_during, out.vote2_after, out.polls_taken);
-    printf("Gate during: ");
-    PrintGateFlags(out.gate_flags_during);
-    printf("\n");
-    PrintCbcr("m-ahb", out.m_ahb_during, out.m_ahb_during);
-    PrintCbcr("s-ahb", out.s_ahb_during, out.s_ahb_during);
-    PrintCbcr("core", out.core_during, out.core_during);
-    PrintCbcr("core-2x", out.core_2x_during, out.core_2x_during);
-    PrintCbcr("se_cbcr", out.se_cbcr_during, out.se_cbcr_during);
-    printf("  CMD=0x%08X (ROOT_OFF=%u UPD=%u)  CFG=0x%08X  DFS=0x%08X  rate=%llu Hz\n",
-           out.cmd_during, (out.cmd_during >> 31U) & 1U, out.cmd_during & 1U,
-           out.cfg_during, out.dfs_status_during, static_cast<unsigned long long>(out.decoded_rate_hz));
-    return 0;
-}
-
-int RunStage0B(HANDLE h, const char* se_name, bool allow_hwcg_ahb, bool allow_shared, bool temp_vote) {
+int RunStage0B(HANDLE h, const char* se_name, bool allow_hwcg_ahb, bool allow_shared) {
     uint32_t slot = 0xFFFFFFFFU;
     for (uint32_t i = 0U; i < qup::kSeCount; ++i) {
         if (strcmp(qup::kAllowlistedSes[i].name, se_name) == 0) {
@@ -175,8 +130,7 @@ int RunStage0B(HANDLE h, const char* se_name, bool allow_hwcg_ahb, bool allow_sh
     in.se_slot     = slot;
     in.flags       = EPIQUP_FLAG_CONFIRM_READ |
                      (allow_hwcg_ahb ? EPIQUP_FLAG_ALLOW_HWCG_AHB : 0U) |
-                     (allow_shared ? EPIQUP_FLAG_ALLOW_SHARED : 0U) |
-                     (temp_vote ? EPIQUP_FLAG_TEMP_VOTE : 0U);
+                     (allow_shared ? EPIQUP_FLAG_ALLOW_SHARED : 0U);
 
     EPIQUP_STAGE0B_OUT out{};
     DWORD returned = 0;
@@ -227,14 +181,18 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         printf("Usage:\n");
         printf("  epiqup-probe stage0a\n");
-        printf("  epiqup-probe votetest <0.2|1.1|0.1|1.5|0.5|0.7> [--allow-hwcg-ahb] [--allow-shared]\n");
-        printf("  epiqup-probe stage0b  <0.2|1.1|0.1|1.5|0.5|0.7> [--vote] [--allow-hwcg-ahb] [--allow-shared]\n");
+        printf("  epiqup-probe stage0b  <0.2|1.1|0.1|1.5|0.5|0.7> [--allow-hwcg-ahb] [--allow-shared]\n");
         return 1;
     }
 
-    const bool need_write = (strcmp(argv[1], "votetest") == 0);
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "votetest") || !strcmp(argv[i], "--vote")) {
+            puts("Temporary votes are disabled. Only qcpep controls VOTE2.");
+            return 2;
+        }
+    }
     HANDLE h = CreateFileW(EPIQUP_PROBE_USER_PATH,
-                           need_write ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
+                           GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -245,20 +203,14 @@ int main(int argc, char** argv) {
     int rc = 1;
     if (strcmp(argv[1], "stage0a") == 0) {
         rc = RunStage0A(h);
-    } else if ((strcmp(argv[1], "votetest") == 0 || strcmp(argv[1], "stage0b") == 0) && argc >= 3) {
+    } else if (strcmp(argv[1], "stage0b") == 0 && argc >= 3) {
         bool allow_hwcg = false;
         bool allow_shared = false;
-        bool temp_vote = false;
         for (int i = 3; i < argc; ++i) {
             if (strcmp(argv[i], "--allow-hwcg-ahb") == 0) allow_hwcg = true;
             if (strcmp(argv[i], "--allow-shared") == 0) allow_shared = true;
-            if (strcmp(argv[i], "--vote") == 0) temp_vote = true;
         }
-        if (strcmp(argv[1], "votetest") == 0) {
-            rc = RunVoteTest(h, argv[2], allow_hwcg, allow_shared);
-        } else {
-            rc = RunStage0B(h, argv[2], allow_hwcg, allow_shared, temp_vote);
-        }
+        rc = RunStage0B(h, argv[2], allow_hwcg, allow_shared);
     } else {
         printf("Invalid arguments.\n");
     }

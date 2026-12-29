@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../src/core/geni_i2c.hxx"
-#include "../src/core/vote_bank.hxx"
+#include "legacy_vote_model.hxx"
 #include <cassert>
 #include <cstdio>
 #include <vector>

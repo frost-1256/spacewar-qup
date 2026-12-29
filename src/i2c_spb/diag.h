@@ -9,7 +9,7 @@ struct SpbStats {
     uint64_t irq_count, ok, nack, err, timeout;
     uint32_t present, online, slot, gsi, avg_us, max_us, vote2, cbcr, cmd, dfs, targets, quarantined;
 };
-struct SpbInfo { SpbStats bus[2]; };
+struct SpbInfo { SpbStats bus[2]; uint32_t version[4]; };
 struct SpbProbe {
     uint64_t before, after;
     uint32_t address, value, result;

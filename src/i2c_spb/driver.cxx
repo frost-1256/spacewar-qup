@@ -18,6 +18,9 @@ using spbfifo::pending;
 using spbfifo::cancelled;
 struct Controller {
     Device hw;
+    PowerInfo pepInfo;
+    int expected;
+    bool entered;
     const qup::SeDescriptor *desc;
     WDFWAITLOCK gate;
     WDFINTERRUPT irq;
@@ -377,11 +380,34 @@ U probe(Controller &d, WDFREQUEST req, SpbProbe &out, U addr, uint8_t reg, U exp
 }
 NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, size_t &bytes) {
     Guard registryLock(h.mutex);
-    if (code == SPB_INFO && !in && out == sizeof(SpbInfo)) {
+    if (code == QUP_POWER_INFO && !in && out == sizeof(PowerPair)) {
+        PowerPair *pair;
+        auto st = WdfRequestRetrieveOutputBuffer(r, out, (void **)&pair, nullptr);
+        if (!NT_SUCCESS(st)) return st;
+        *pair = {};
+        for (U i = 0; i < 2; ++i) {
+            auto d = h.ports[i];
+            if (d) {
+                Guard g(d->gate);
+                d->hw.power.snapshot(i, pair->w[i]);
+                if (!pair->w[i].wrapper_d0) {
+                    pair->w[i] = d->pepInfo;
+                    pair->w[i].lease_status = pep::unavailable;
+                }
+            } else pair->w[i].lease_status = pep::unavailable;
+        }
+        bytes = out;
+        return STATUS_SUCCESS;
+    }
+    if (code == SPB_INFO && !in && (out == sizeof(SpbInfo) || out == sizeof(SpbStats)*2)) {
         SpbInfo *info;
         auto st = WdfRequestRetrieveOutputBuffer(r, out, reinterpret_cast<void **>(&info), nullptr);
         if (!NT_SUCCESS(st)) return st;
         RtlZeroMemory(info, out);
+        if (out == sizeof(SpbInfo)) {
+            info->version[0] = 1;
+            info->version[3] = 4;
+        }
         for (U i = 0; i < 2; ++i) {
             auto ptr = h.ports[i];
             if (!ptr) continue;
@@ -486,18 +512,47 @@ NTSTATUS enter(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
     d.bus().quarantine = !ok;
     return ok ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
+// KMDF can register PoFx after the first interrupt-enable callback.
+// Rendezvous without waiting in either callback. Subsequent D0 entries
+// can reuse the registration until KMDF explicitly withdraws it.
+NTSTATUS admit(WDFDEVICE dev, Controller &d) {
+    if (!d.entered || !d.pepInfo.pofx_registered || d.online) return STATUS_SUCCESS;
+    if (!d.lease().ready()) return STATUS_DEVICE_NOT_READY;
+    if (!d.desc->wrapper) {
+        Lease audio{d.hw, d.hw.buses[1], qup::kAllowlistedSes[1], 2};
+        if (!audio.ready()) return STATUS_DEVICE_NOT_READY;
+    }
+    auto st = d.hw.power.publish(dev, d.desc->wrapper, d.pepInfo);
+    d.online = NT_SUCCESS(st);
+    return st;
+}
+NTSTATUS registered(WDFDEVICE dev, POHANDLE handle) {
+    auto &d = *get(dev);
+    Guard guard(d.gate);
+    d.pepInfo.pofx_registered = handle != nullptr;
+    d.pepInfo.pofx_status = handle ? 0 : pep::unavailable;
+    return handle ? admit(dev, d) : STATUS_DEVICE_NOT_READY;
+}
+void unregistering(WDFDEVICE dev, POHANDLE) {
+    auto &d = *get(dev);
+    Guard guard(d.gate);
+    d.pepInfo.pofx_registered = 0;
+    d.online = false;
+    if (d.desc && d.hw.power.pinned)
+        d.pepInfo.pofx_status = U(d.hw.power.withdraw(dev, d.desc->wrapper));
+}
 NTSTATUS online(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
     auto &d = *get(dev);
     Guard guard(d.gate);
-    d.online = true;
-    return STATUS_SUCCESS;
+    d.entered = true;
+    return admit(dev, d);
 }
 NTSTATUS leave(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
     auto &d = *get(dev);
     Guard guard(d.gate);
-    d.online = false;
+    d.entered = d.online = false;
     unlockBus(d);
-    return STATUS_SUCCESS;
+    return d.hw.power.withdraw(dev, d.desc->wrapper);
 }
 NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     auto &d = *get(dev);
@@ -524,36 +579,26 @@ NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     }
     if (d.desc) {
         auto &b = d.bus();
-        if (b.voted && d.hw.votes.shared && d.hw.vote.p &&
-            d.hw.votes.change(d.hw.vote, d.desc->vote_mask, false)) b.voted = false;
         for (auto &pin : b.pin) pin.close();
         b.se.close();
     }
     for (auto &a : d.hw.ahb) a.close();
     d.hw.cores.close();
     d.hw.vote.close();
-    d.hw.votes.close();
+    if (d.desc && d.hw.power.pinned) {
+        auto st = d.hw.power.withdraw(dev, d.desc->wrapper);
+        if (!NT_SUCCESS(st)) return st;
+    }
+    d.hw.power.close();
     d.hw.locks.close();
+    d.entered = d.online = false;
     d.desc = nullptr;
     return STATUS_SUCCESS;
 }
 NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     auto &d = *get(dev);
-    WDF_DEVICE_PROPERTY_DATA prop;
-    WDF_DEVICE_PROPERTY_DATA_INIT(&prop, &DEVPKEY_Device_InstanceId);
-    WCHAR id[128] = {};
-    ULONG bytes = 0;
-    DEVPROPTYPE type = 0;
-    auto st = WdfDeviceQueryPropertyEx(dev, &prop, sizeof(id), id, &bytes, &type);
-    if (!NT_SUCCESS(st) || type != DEVPROP_TYPE_STRING || bytes < 2 || bytes > sizeof(id) ||
-        id[bytes / sizeof(WCHAR) - 1]) return STATUS_NOT_SUPPORTED;
-    UNICODE_STRING actual;
-    RtlInitUnicodeString(&actual, id);
-    DECLARE_CONST_UNICODE_STRING(i2c2, L"ACPI\\QCOM0A10\\2");
-    DECLARE_CONST_UNICODE_STRING(ic10, L"ACPI\\QCOM0A10\\A");
-    int expected = RtlEqualUnicodeString(&actual, &i2c2, TRUE) ? 0 :
-                   RtlEqualUnicodeString(&actual, &ic10, TRUE) ? 2 : -1;
-    if (expected < 0) return STATUS_NOT_SUPPORTED;
+    const int expected = d.expected;
+    NTSTATUS st;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR ir = nullptr, it = nullptr;
     uint64_t base = 0;
     for (ULONG i = 0; i < WdfCmResourceListGetCount(translated); ++i) {
@@ -578,7 +623,7 @@ NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     auto &b = d.bus();
     auto &hw = d.hw;
     auto w = d.desc->wrapper;
-    if (!hw.locks.open() || !hw.votes.open() || !hw.vote.map(0x152000) ||
+    if (!hw.power.open() || !hw.locks.open() || !hw.vote.map() ||
         !hw.cores.map(0x123000) || !hw.ahb[w].map(w ? 0x118000 : 0x117000) || !b.se.map(base))
         return STATUS_INSUFFICIENT_RESOURCES;
     for (U i = 0; i < 2; ++i)
@@ -610,6 +655,38 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     st = WdfDeviceCreate(&init, &a, &dev);
     if (!NT_SUCCESS(st)) return st;
     auto &d = *get(dev);
+    WDF_DEVICE_PROPERTY_DATA prop;
+    WDF_DEVICE_PROPERTY_DATA_INIT(&prop, &DEVPKEY_Device_InstanceId);
+    WCHAR id[128] = {};
+    ULONG bytes = 0;
+    DEVPROPTYPE type = 0;
+    st = WdfDeviceQueryPropertyEx(dev, &prop, sizeof(id), id, &bytes, &type);
+    if (!NT_SUCCESS(st) || type != DEVPROP_TYPE_STRING || bytes < 2 || bytes > sizeof(id) || bytes % sizeof(WCHAR) ||
+        id[bytes / sizeof(WCHAR) - 1]) return STATUS_NOT_SUPPORTED;
+    UNICODE_STRING actual;
+    RtlInitUnicodeString(&actual, id);
+    DECLARE_CONST_UNICODE_STRING(i2c2, L"ACPI\\QCOM0A10\\2");
+    DECLARE_CONST_UNICODE_STRING(ic10, L"ACPI\\QCOM0A10\\A");
+    int expected = RtlEqualUnicodeString(&actual, &i2c2, TRUE) ? 0 :
+                   RtlEqualUnicodeString(&actual, &ic10, TRUE) ? 2 : -1;
+    if (expected < 0) return STATUS_NOT_SUPPORTED;
+    d.expected = expected;
+    st = pep::registerNode(dev, expected ? pep::Node::IC10 : pep::Node::I2C2, d.pepInfo);
+    if (!NT_SUCCESS(st)) return st;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+    idle.DxState = PowerDeviceD3;
+    idle.IdleTimeout = 1000;
+    idle.IdleTimeoutType = SystemManagedIdleTimeoutWithHint;
+    st = WdfDeviceAssignS0IdleSettings(dev, &idle);
+    if (!NT_SUCCESS(st)) return st;
+    WDF_POWER_FRAMEWORK_SETTINGS fx;
+    WDF_POWER_FRAMEWORK_SETTINGS_INIT(&fx);
+    fx.PoFxDeviceContext = &d;
+    fx.EvtDeviceWdmPostPoFxRegisterDevice = registered;
+    fx.EvtDeviceWdmPrePoFxUnregisterDevice = unregistering;
+    st = WdfDeviceWdmAssignPowerFrameworkSettings(dev, &fx);
+    if (!NT_SUCCESS(st)) return st;
     KeInitializeEvent(&d.event, SynchronizationEvent, FALSE);
     WDF_OBJECT_ATTRIBUTES_INIT(&a);
     a.ParentObject = dev;
