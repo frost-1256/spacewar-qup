@@ -49,7 +49,9 @@ void resources(const Field &f, bool on, bool w, bool i2c, const std::string &se)
     U a[] = {153600000, 148000000, 5000}, b[] = {1666, 50000000, 3000};
     U routes = 0, clocks = 0;
     const bool audio = i2c && std::string(suffix) == "0";
-    assert(f.items.size() == (audio ? 11u : 10u));
+    const bool fp_se6 = i2c && std::string(suffix) == "1";
+    const bool extra = audio || fp_se6;
+    assert(f.items.size() == (extra ? 11u : 10u));
     for (size_t j = 2; j < f.items.size(); ++j) {
         auto &t = f.items[j].items;
         assert(t.size() == 2);
@@ -65,19 +67,20 @@ void resources(const Field &f, bool on, bool w, bool i2c, const std::string &se)
             assert(t[0].str == "CLOCK" && v.size() >= 2);
             std::string wrap = std::string("gcc_qupv3_wrap") + suffix,
                         ahb = std::string("gcc_qupv3_wrap_") + suffix;
+            std::string extra_clk = audio ? "gcc_qupv3_wrap0_s2_clk" : "gcc_qupv3_wrap1_s6_clk";
             std::string names[] = {wrap + "_core_clk", wrap + "_core_2x_clk", ahb + "_m_ahb_clk",
-                                   ahb + "_s_ahb_clk", se, "gcc_qupv3_wrap0_s2_clk"};
-            for (U i = 0; i < (audio ? 6u : 5u); i++)
+                                   ahb + "_s_ahb_clk", se, extra_clk};
+            for (U i = 0; i < (extra ? 6u : 5u); i++)
                 if (v[0].str == names[i]) {
                     clocks |= 1u << i;
-                    if (i >= 4 && i2c && on)
+                    if ((i == 4 || (i == 5 && audio)) && i2c && on)
                         assert(v.size() == 4 && v[1].num == 8 && v[2].num == 19200000 && v[3].num == 4);
                     else
                         assert(v.size() == 2 && v[1].num == (on ? 1u : 2u));
                 }
         }
     }
-    assert(routes == 7 && clocks == (audio ? 63u : 31u));
+    assert(routes == 7 && clocks == (extra ? 63u : 31u));
 }
 void packages() {
     const char *paths[] = {"I2C2", "IC10", "UARD", "UAR8", "SP14"};

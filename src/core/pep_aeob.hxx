@@ -130,9 +130,12 @@ struct Encoder {
             clock(m, 1);
             clock(s, 1);
             clock(se, i2c ? 8 : 1, i2c ? 19200000 : 0);
-            // I2C2 owns the adjacent audio SE, which has no ACPI node.
+            // I2C2 owns the adjacent audio SE (0.2), which has no ACPI node.
             if (i2c && !w) clock("gcc_qupv3_wrap0_s2_clk", 8, 19200000);
+            // IC10 owns the adjacent TZ Secure SPI14 SE (1.6, Goodix FP), which has no ACPI node.
+            if (i2c && w) clock("gcc_qupv3_wrap1_s6_clk", 1);
         } else {
+            if (i2c && w) clock("gcc_qupv3_wrap1_s6_clk", 2);
             if (i2c && !w) clock("gcc_qupv3_wrap0_s2_clk", 2);
             clock(se, 2);
             clock(s, 2);
