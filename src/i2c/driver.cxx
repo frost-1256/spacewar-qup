@@ -51,7 +51,7 @@ void info(Device &dev, EPII2C_INFO &out) {
     out = {};
     out.abi_version = 1;
     out.driver_version[0] = 1;
-    out.driver_version[3] = 7;
+    out.driver_version[3] = 8;
     for (U i = 0; i < 3; i++) {
         auto &b = dev.buses[i];
         Guard g(b.lock);
@@ -63,6 +63,11 @@ void info(Device &dev, EPII2C_INFO &out) {
         for (U j = 0; j < 2; j++)
             v.pin_ctl[j] = b.pin[j].read();
         v.vote2 = dev.vote.read(8);
+        pep::Token pin(dev.power, d.wrapper);
+        if (!pin.held) {
+            v.se_cbcr = v.cmd = v.dfs = ~0u;
+            continue;
+        }
         v.se_cbcr = page.read(d.se_cbcr_off);
         v.cmd = page.read(d.se_cmd_rcgr_off);
         v.dfs = page.read(d.se_cmd_rcgr_off + 20);

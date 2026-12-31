@@ -78,6 +78,12 @@ bool info(HANDLE h, EPIUART_DIAG &d, bool verify = false) {
           L"trips=%u empty=%u lost=%u last_m=%08X last_s=%08X last_fifo=%08X\n",
           r.cmd_rcgr,r.cfg_rcgr,r.m,r.n,r.d,r.cbcr,r.valid,r.ser_m_clk,r.ser_s_clk,r.m_irq_en,
           r.s_irq_en,r.rx_fifo_status,r.trips,r.empty,r.lost,r.last_m,r.last_s,r.last_fifo);
+    EPIUART_IDLE_DIAG id{};
+    if (ctl(h, IOCTL_EPIUART_IDLE_DIAG, nullptr, 0, &id, sizeof(id)))
+        trace(L"wakeConnected=%u autoParked=%u autoParkCount=%u wakeCount=%u wakeTxCount=%u "
+              L"optionalWhileActive=%u idleTimeoutMs=%u\n",
+              id.wake_connected, id.auto_parked, id.auto_park_count, id.wake_count,
+              id.wake_tx_count, id.optional_while_active, id.idle_timeout_ms);
     if (!verify) return true;
     const auto idx = d.baud == 115200 ? 0u : d.baud == 3000000 ? 4u : ~0u;
     return s.f0_active && !s.pstate_status && s.pstate_idx == idx && epiUartRateMatches(r,d);
@@ -158,9 +164,69 @@ HANDLE openPort(const wchar_t *path, unsigned attempt) {
         trace(L"Open %u OK\n", attempt);
     return h;
 }
+bool printCtrlDiag(int filterSe = -1) {
+    HANDLE h = CreateFileW(L"\\\\.\\EpiUartDiag", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        trace(L"Open \\\\.\\EpiUartDiag failed win32=%lu\n", GetLastError());
+        return false;
+    }
+    EPIUART_CTRL_DIAG cd{};
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_EPIUART_CTRL_DIAG, nullptr, 0, &cd, sizeof(cd), &bytes, nullptr);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (!ok || bytes != sizeof(cd)) {
+        trace(L"IOCTL_EPIUART_CTRL_DIAG failed win32=%lu bytes=%lu/%zu\n", err, bytes, sizeof(cd));
+        return false;
+    }
+    trace(L"EpiUart %u.%u.%u.%u\n", cd.version[0], cd.version[1], cd.version[2], cd.version[3]);
+    bool shown = false;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &p = cd.port[i];
+        if (!p.present) {
+            if (filterSe < 0 || (i == 0 ? 5 : 7) == filterSe)
+                trace(L"%s: absent\n", i ? L"UAR8(COM2)" : L"UARD(COM1)");
+            continue;
+        }
+        if (filterSe >= 0 && int(p.se) != filterSe)
+            continue;
+        shown = true;
+        trace(L"%s (0.%u): online=%u clock=%u state=%u opened=%u failed=%u f0_active=%u pofx=%u "
+              L"pstate_idx=%u pstate_status=%08X baud=%u root=%u vote=%08X\n",
+              i ? L"UAR8(COM2)" : L"UARD(COM1)", p.se, p.online, p.clock, p.state, p.opened, p.failed,
+              p.f0_active, p.pofx_registered, p.pstate_idx, p.pstate_status, p.baud, p.root, p.vote);
+        trace(L"  wakeConnected=%u wakeCreateStatus=%08X wakeRetryStatus=%08X wakeFallbackStatus=%08X "
+              L"wakeRawFlags=%04X wakeTrFlags=%04X wakeVec=%u wakeLvl=%u wakePassive=%u "
+              L"wakeArmed=%u wakeReportedActive=%u\n",
+              p.wake_connected, p.wake_create_status, p.wake_retry_status, p.wake_fallback_status,
+              p.wake_raw_flags, p.wake_tr_flags, p.wake_vector, p.wake_level, p.wake_passive,
+              p.wake_armed, p.wake_reported_active);
+        trace(L"  autoParked=%u autoParkCount=%u wakeCount=%u wakeTxCount=%u optionalWhileActive=%u "
+              L"idleTimeoutMs=%u\n",
+              p.auto_parked, p.auto_park_count, p.wake_count, p.wake_tx_count,
+              p.optional_while_active, p.idle_timeout_ms);
+        trace(L"  pendingRead=%u pendingWrite=%u pendingWait=%u waitMask=%08X waitEvents=%08X "
+              L"lastUnhandledIoctl=%08X unhandledIoctlCount=%u lastOffStatus=%08X offFailCount=%u "
+              L"lastStage=%08X\n",
+              p.pending_read, p.pending_write, p.pending_wait, p.wait_mask, p.wait_events,
+              p.last_unhandled_ioctl, p.unhandled_ioctl_count, p.last_off_status, p.off_fail_count,
+              p.last_stage);
+        trace(L"  tx=%llu rx=%llu irq=%llu off=%u on=%u queued=%u errors=%X overrun=%u framing=%u "
+              L"parity=%u trips=%u empty=%u lost=%u\n",
+              p.tx, p.rx, p.irq, p.off, p.on, p.queued, p.errors, p.overrun, p.framing, p.parity,
+              p.trips, p.empty, p.lost);
+    }
+    return filterSe < 0 || shown;
+}
 int wmain(int argc, wchar_t **argv) {
+    if (argc == 2 && !wcscmp(argv[1], L"diag")) {
+        bool ok = printCtrlDiag(-1);
+        trace(L"diag %ls\n", ok ? L"PASS" : L"FAIL");
+        return ok ? 0 : 1;
+    }
     if (argc < 3) {
-        trace(L"epiuart-test info|rate-check|clock-cycle|loopback COM1 [--baud 115200|3000000] [--bytes "
+        trace(L"epiuart-test diag | info|rate-check|clock-cycle|loopback COM1 [--baud 115200|3000000] [--bytes "
                 L"65536]\nstep-reopen COM1 | step-loopback COM1 | step-baud COM1 115200 | step-purge COM1 | step-txrx COM1 64\n");
         return 2;
     }
@@ -207,8 +273,16 @@ int wmain(int argc, wchar_t **argv) {
     if (swprintf_s(path, L"%ls%ls", !_wcsnicmp(argv[2], L"COM", 3) ? L"\\\\.\\" : L"", argv[2]) < 0)
         return 2;
     HANDLE h = openPort(path, 1);
-    if (h == INVALID_HANDLE_VALUE)
+    if (h == INVALID_HANDLE_VALUE) {
+        if (show && GetLastError() == ERROR_ACCESS_DENIED) {
+            int filterSe = !_wcsicmp(argv[2], L"COM1") ? 5 : !_wcsicmp(argv[2], L"COM2") ? 7 : -1;
+            trace(L"Falling back to \\\\.\\EpiUartDiag (read-only)\n");
+            bool ok = printCtrlDiag(filterSe);
+            trace(L"info %ls\n", ok ? L"PASS" : L"FAIL");
+            return ok ? 0 : 1;
+        }
         return 1;
+    }
     EPIUART_DIAG d = {};
     bool ok = info(h, d);
     if (reopen) {

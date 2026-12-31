@@ -2,6 +2,7 @@
 // Independent open-source SM7325 GENI UART driver based on reverse engineering.
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <ntstrsafe.h>
 #include <initguid.h>
 #include <ntddser.h>
@@ -9,6 +10,7 @@
 #include "../core/qup_geni_core.hxx"
 #include "../core/vote_bank.hxx"
 #include "../core/geni_uart.hxx"
+#include "../core/uart_idle.hxx"
 #include "../core/uart_pofx.hxx"
 namespace {
 using namespace uart;
@@ -119,14 +121,21 @@ struct Device {
     Page se;
     Clocks clocks;
     WDFINTERRUPT irq, wake;
-    WDFTIMER timer;
+    WDFTIMER timer, idleTimer;
+    WDFWORKITEM idleWork, wakeTxWork, wakeFallbackWork;
     WDFQUEUE reads, writes;
     WDFWAITLOCK config;
     KSPIN_LOCK spin;
-    Pending read, write, wait, counter;
+    Pending read, write, wait, counter, wakeTx, wakeRead;
+    IdlePolicy idle;
     uint64_t counterTarget;
     bool single;
-    volatile LONG wakeArmed;
+    volatile LONG wakeArmed, wakePending, wakeReportedActive, optionalParkHint, online;
+    U hubIdx;
+    bool published, wakeIsLevel, wakePassive, wakeUseFallback;
+    U wakeCreateStatus, wakeRetryStatus, wakeFallbackStatus;
+    U wakeRawFlags, wakeTrFlags, wakeVector, wakeLevel;
+    U lastUnhandledIoctl, unhandledIoctlCount, lastOffStatus, offFailCount;
     SERIAL_TIMEOUTS timeouts;
     SERIAL_CHARS chars;
     SERIAL_HANDFLOW hand;
@@ -138,7 +147,16 @@ struct Device {
     bool accept, handoff, moving, link, opened, resume, paused, failed;
     volatile LONG wakeCount;
 };
+struct Hub {
+    WDFWAITLOCK mutex;
+    WDFDEVICE diag;
+    Device *ports[2];
+    EX_RUNDOWN_REF rundown[2];
+    bool removing[2];
+};
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Device, context)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Hub, registry)
+Hub &hub(WDFDEVICE d) { return *registry(WdfDeviceGetDriver(d)); }
 struct Guard {
     Device &d;
     KIRQL old;
@@ -151,6 +169,32 @@ struct Passive {
     ~Passive() { WdfWaitLockRelease(d.config); }
 };
 uint64_t now() { return KeQueryInterruptTime() / 10000; }
+void armIdleTimer(Device &d, U ms) {
+    if (d.idleTimer && d.wake && ms && ms != ~0u)
+        WdfTimerStart(d.idleTimer, WDF_REL_TIMEOUT_IN_MS(ms));
+}
+void stopIdleTimer(Device &d, bool wait) {
+    if (d.idleTimer)
+        WdfTimerStop(d.idleTimer, wait ? TRUE : FALSE);
+}
+void setWakeActive(Device &d, bool active) {
+    if (!d.wake)
+        return;
+    if (active) {
+        if (!InterlockedExchange(&d.wakeReportedActive, 1))
+            WdfInterruptReportActive(d.wake);
+    } else {
+        if (InterlockedExchange(&d.wakeReportedActive, 0))
+            WdfInterruptReportInactive(d.wake);
+    }
+}
+void onPowerNotRequired(void *ctx) {
+    auto &d = *static_cast<Device *>(ctx);
+    if (d.wake && d.idleWork) {
+        InterlockedExchange(&d.optionalParkHint, 1);
+        WdfWorkItemEnqueue(d.idleWork);
+    }
+}
 struct Done {
     struct Entry {
         WDFREQUEST r;
@@ -211,6 +255,10 @@ void cancel(WDFREQUEST r) {
                 d.failed = true;
             d.write = {};
         }
+        if (d.wakeTx.req == r)
+            d.wakeTx = {};
+        if (d.wakeRead.req == r)
+            d.wakeRead = {};
         if (d.read.req == r)
             d.read = {};
         if (d.wait.req == r)
@@ -230,6 +278,10 @@ void stopRequest(WDFQUEUE, WDFREQUEST r, ULONG) {
                 d.failed = true;
             done.finish(d.write, STATUS_CANCELLED, 0);
         }
+        if (d.wakeTx.req == r)
+            done.finish(d.wakeTx, STATUS_CANCELLED, 0);
+        if (d.wakeRead.req == r)
+            done.finish(d.wakeRead, STATUS_CANCELLED, 0);
         if (d.read.req == r)
             done.finish(d.read, STATUS_CANCELLED, 0);
         if (d.wait.req == r)
@@ -301,9 +353,14 @@ void pump(Device &d) {
                 else if ((r.end && t >= r.end) || (r.pos && r.interval && t - r.last >= r.interval))
                     done.finish(r, STATUS_TIMEOUT, r.pos);
             }
+            if (d.wait.req && (p.events & p.mask)) {
+                *reinterpret_cast<ULONG *>(d.wait.buf) = p.take();
+                done.finish(d.wait, STATUS_SUCCESS, 4);
+            }
             if (d.counter.req && d.counter.end && t >= d.counter.end)
                 done.finish(d.counter, STATUS_SERIAL_COUNTER_TIMEOUT, 0);
-            if ((r.req && (r.end || (r.pos && r.interval))) || (d.counter.req && d.counter.end))
+            if (needsPollTimer(false, false, r.req != nullptr, r.end, r.pos, r.interval,
+                               d.counter.req != nullptr, d.counter.end))
                 WdfTimerStart(d.timer, WDF_REL_TIMEOUT_IN_MS(2));
         } else if (!d.clocks.alive()) {
             WdfInterruptAcquireLock(d.irq);
@@ -389,6 +446,8 @@ void pump(Device &d) {
                 done.finish(d.wait, STATUS_SUCCESS, 4);
             }
             const bool progress = priorRx != p.stats.rx || priorTx != p.stats.tx || priorPos != w.pos;
+            if (delivered || progress)
+                d.idle.touch(t);
             if (delivered || !valid) {
                 const bool permit = d.budget.allow(t, progress, valid);
                 WdfInterruptAcquireLock(d.irq);
@@ -409,7 +468,8 @@ void pump(Device &d) {
                     done.finish(d.counter, STATUS_IO_DEVICE_ERROR, 0);
                 }
             }
-            if (d.write.req || d.read.req || d.wait.req || d.counter.req || d.single)
+            if (needsPollTimer(d.write.req != nullptr, d.single, d.read.req != nullptr, d.read.end,
+                               d.read.pos, d.read.interval, d.counter.req != nullptr, d.counter.end))
                 WdfTimerStart(d.timer, WDF_REL_TIMEOUT_IN_MS(2));
         }
     }
@@ -427,12 +487,10 @@ void submit(WDFQUEUE q, WDFREQUEST req, size_t size) {
     void *buffer = nullptr;
     NTSTATUS status = tx ? WdfRequestRetrieveInputBuffer(req, size, &buffer, nullptr)
                          : WdfRequestRetrieveOutputBuffer(req, size, &buffer, nullptr);
+    bool wakeTx = false, deferRead = false;
     if (NT_SUCCESS(status)) {
         Guard lock(d);
-        if (d.moving || d.failed || (!d.port.stats.clock && tx))
-            status = STATUS_DEVICE_NOT_READY;
-        else {
-            auto &a = tx ? d.write : d.read;
+        auto buildPending = [&](Pending &a) {
             auto &t = d.timeouts;
             U mul = tx ? t.WriteTotalTimeoutMultiplier : t.ReadTotalTimeoutMultiplier;
             U c = tx ? t.WriteTotalTimeoutConstant : t.ReadTotalTimeoutConstant;
@@ -449,6 +507,36 @@ void submit(WDFQUEUE q, WDFREQUEST req, size_t size) {
             }
             if (c || mul)
                 a.end = now() + c + size * mul;
+        };
+        if (tx && d.idle.shouldWakeForTx(d.wake != nullptr, d.opened, d.resume, d.failed, d.port.state)) {
+            if (d.wakeTx.req)
+                status = STATUS_DEVICE_BUSY;
+            else {
+                buildPending(d.wakeTx);
+                status = WdfRequestMarkCancelableEx(req, cancel);
+                if (!NT_SUCCESS(status))
+                    d.wakeTx = {};
+                else
+                    wakeTx = true;
+            }
+        } else if (!tx && d.idle.shouldDeferRead(d.wake != nullptr, d.opened, d.resume, d.failed)) {
+            if (d.wakeRead.req)
+                status = STATUS_DEVICE_BUSY;
+            else {
+                buildPending(d.wakeRead);
+                status = WdfRequestMarkCancelableEx(req, cancel);
+                if (!NT_SUCCESS(status))
+                    d.wakeRead = {};
+                else
+                    deferRead = true;
+            }
+        } else if (d.moving || d.failed || (!d.port.stats.clock && tx)) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else {
+            auto &a = tx ? d.write : d.read;
+            buildPending(a);
+            if (tx)
+                d.idle.touch(now());
             status = WdfRequestMarkCancelableEx(req, cancel);
             if (!NT_SUCCESS(status))
                 a = {};
@@ -456,28 +544,80 @@ void submit(WDFQUEUE q, WDFREQUEST req, size_t size) {
     }
     if (!NT_SUCCESS(status))
         WdfRequestComplete(req, status);
-    else
+    else if (wakeTx)
+        WdfWorkItemEnqueue(d.wakeTxWork);
+    else if (!deferRead)
         pump(d);
 }
-// The passive configuration lock serializes D0, private power, wake and line changes.
+// The passive configuration lock serializes D0, private power, wake, auto-park and line changes.
 // Only the short handoff uses the interrupt lock. No section access at elevated IRQL.
-NTSTATUS switchPort(Device &d, U state, const Line *line = nullptr, int loop = -1) {
-    const auto drainDeadline = now() + 500;
-    for (;;) {
-        {
-            Guard g(d);
-            if (!d.write.req && !d.single) {
-                d.moving = true;
-                break;
-            }
+NTSTATUS switchPort(Device &d, U state, const Line *line = nullptr, int loop = -1, bool idlePark = false) {
+    if (idlePark) {
+        Guard g(d);
+        const auto t = now();
+        const bool alive = d.port.stats.clock && d.clocks.alive();
+        const U rxWords = alive ? (d.se.read(0x804) & 0x1ffffff) : 0;
+        const bool txBusy = alive && ((d.se.read(0x40) & 1) || (d.se.read(0x800) & 0xfffffff));
+        if (rxWords || txBusy) {
+            d.idle.touch(t);
+            return STATUS_DEVICE_BUSY;
         }
-        if (now() >= drainDeadline)
-            return static_cast<NTSTATUS>(Stage::DrainTimeout);
-        LARGE_INTEGER delay;
-        delay.QuadPart = -10000;
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (d.idle.evaluate(t, d.wake != nullptr, d.opened, d.resume, d.failed, d.moving, d.port.state,
+                            d.write.req != nullptr, d.single, d.paused, rxWords, txBusy) != 0)
+            return STATUS_DEVICE_BUSY;
+        d.idle.inProgress = true;
+        d.moving = true;
+    } else {
+        const auto drainDeadline = now() + 500;
+        for (;;) {
+            {
+                Guard g(d);
+                const bool txHwBusy = d.port.stats.clock && d.clocks.alive() &&
+                                      ((d.se.read(0x40) & 1) || (d.se.read(0x800) & 0xfffffff));
+                if (!d.write.req && !d.single && !txHwBusy) {
+                    d.moving = true;
+                    break;
+                }
+            }
+            if (now() >= drainDeadline) {
+                const NTSTATUS st = static_cast<NTSTATUS>(Stage::DrainTimeout);
+                if (state == 8) {
+                    Guard g(d);
+                    d.lastOffStatus = U(st);
+                    ++d.offFailCount;
+                }
+                return st;
+            }
+            LARGE_INTEGER delay;
+            delay.QuadPart = -10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
     }
+    const bool armWakeBeforeOff = (state == 8 && d.wake && d.opened);
+    if (armWakeBeforeOff) {
+        // Arm and report active before dropping clocks so an edge during power-down latches wakePending.
+        InterlockedExchange(&d.wakePending, 0);
+        InterlockedExchange(&d.wakeArmed, 1);
+        setWakeActive(d, true);
+    }
+    bool busyAbort = false;
     WdfInterruptAcquireLock(d.irq);
+    if (idlePark && d.port.stats.clock && d.clocks.alive()) {
+        if ((d.se.read(0x40) & 1) || (d.se.read(0x800) & 0xfffffff) || (d.se.read(0x804) & 0x1ffffff)) {
+            busyAbort = true;
+        }
+    }
+    if (busyAbort) {
+        WdfInterruptReleaseLock(d.irq);
+        InterlockedExchange(&d.wakeArmed, 0);
+        InterlockedExchange(&d.wakePending, 0);
+        setWakeActive(d, false);
+        Guard g(d);
+        d.idle.inProgress = false;
+        d.moving = false;
+        d.idle.touch(now());
+        return STATUS_DEVICE_BUSY;
+    }
     d.accept = false;
     bool lost = d.port.stats.clock && !d.clocks.alive();
     if (d.port.stats.clock && !lost) {
@@ -511,6 +651,7 @@ NTSTATUS switchPort(Device &d, U state, const Line *line = nullptr, int loop = -
             ok = p.power(d.se, d.clocks, state);
         }
     }
+    const bool keepWakeArmed = ok && p.state == 8 && d.opened && d.wake != nullptr;
     {
         Guard g(d);
         WdfInterruptAcquireLock(d.irq);
@@ -518,30 +659,170 @@ NTSTATUS switchPort(Device &d, U state, const Line *line = nullptr, int loop = -
         if (ok && state == 1 && !d.clocks.alive())
             ok = p.fail(Stage::FinalClock);
         d.accept = ok && state == 1 && d.resume && d.opened && p.stats.clock != 0;
-        InterlockedExchange(&d.wakeArmed, p.state == 8 && d.opened ? 1 : 0);
+        if (!keepWakeArmed) {
+            InterlockedExchange(&d.wakeArmed, 0);
+            InterlockedExchange(&d.wakePending, 0);
+        }
         if (d.accept)
             d.se.write(0xe1c, pioIrqs);
         WdfInterruptReleaseLock(d.irq);
         d.moving = false;
-        d.failed = !ok;
+        const bool txBusy = p.stage == Stage::TxBusy;
+        const bool clockAlive = p.stats.clock && d.clocks.alive();
+        if (idlePark) {
+            d.idle.onParkComplete(ok);
+            d.failed = IdlePolicy::shouldFailOnOffError(ok, txBusy, clockAlive);
+            if (!ok) {
+                d.lastOffStatus = U(p.stage);
+                ++d.offFailCount;
+                if (txBusy)
+                    d.idle.touch(now());
+            } else {
+                d.lastOffStatus = STATUS_SUCCESS;
+            }
+        } else {
+            d.failed = (state == 8) ? IdlePolicy::shouldFailOnOffError(ok, txBusy, clockAlive) : !ok;
+            if (state == 8) {
+                d.lastOffStatus = ok ? STATUS_SUCCESS : U(p.stage);
+                if (!ok)
+                    ++d.offFailCount;
+            }
+            if (ok && state == 1) {
+                d.idle.onActive(now(), true);
+                if (d.resume && d.opened && d.wake)
+                    armIdleTimer(d, d.idle.timeoutMs);
+                else
+                    stopIdleTimer(d, false);
+            } else if (ok || state != 8 || !txBusy || !clockAlive) {
+                d.idle.onExplicitOff();
+                stopIdleTimer(d, false);
+            }
+        }
     }
+    if (!keepWakeArmed)
+        setWakeActive(d, false);
     if (ok && d.resume)
         pump(d);
     return ok ? STATUS_SUCCESS : static_cast<NTSTATUS>(p.stage);
+}
+void idleTimeout(WDFTIMER timer) {
+    auto &d = *context(static_cast<WDFDEVICE>(WdfTimerGetParentObject(timer)));
+    Guard lock(d);
+    const U waitMs = d.idle.evaluate(now(), d.wake != nullptr, d.opened, d.resume, d.failed, d.moving,
+                                     d.port.state, d.write.req != nullptr, d.single, d.paused, 0, false);
+    if (waitMs == 0)
+        WdfWorkItemEnqueue(d.idleWork);
+    else if (waitMs != ~0u)
+        armIdleTimer(d, waitMs);
+    else if (d.wake && d.opened && d.resume && !d.failed && d.port.state == 1 && !d.idle.autoParked)
+        armIdleTimer(d, d.idle.timeoutMs);
+}
+void idleWorkFn(WDFWORKITEM item) {
+    auto &d = *context(static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(item)));
+    Done done = {};
+    bool runPump = false;
+    {
+        Passive lock(d);
+        InterlockedExchange(&d.optionalParkHint, 0);
+        NTSTATUS st = switchPort(d, 8, nullptr, -1, true);
+        Guard g(d);
+        if (d.wakeRead.req) {
+            if (!d.read.req && !d.failed && d.opened && d.resume) {
+                d.read = d.wakeRead;
+                d.wakeRead = {};
+                runPump = true;
+            } else {
+                done.finish(d.wakeRead, STATUS_DEVICE_NOT_READY, 0);
+            }
+        }
+        if (st == STATUS_DEVICE_BUSY && d.wake && d.opened && d.resume && !d.failed && d.port.state == 1 &&
+            !d.idle.autoParked) {
+            const U waitMs = d.idle.evaluate(now(), true, true, true, false, false, 1,
+                                             d.write.req != nullptr, d.single, d.paused, 0, false);
+            armIdleTimer(d, (waitMs && waitMs != ~0u) ? waitMs : d.idle.timeoutMs);
+        }
+    }
+    done.complete();
+    if (runPump)
+        pump(d);
+}
+void wakeTxWorkFn(WDFWORKITEM item) {
+    auto &d = *context(static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(item)));
+    Done done = {};
+    bool runPump = false;
+    {
+        Passive lock(d);
+        bool needWake = false;
+        {
+            Guard g(d);
+            if (!d.wakeTx.req)
+                return;
+            if (!d.opened || !d.resume || d.failed) {
+                done.finish(d.wakeTx, STATUS_DEVICE_NOT_READY, 0);
+            } else {
+                needWake = d.idle.autoParked && d.port.state == 8;
+            }
+        }
+        if (done.used == 0 && needWake) {
+            NTSTATUS ws = switchPort(d, 1);
+            Guard g(d);
+            if (NT_SUCCESS(ws))
+                ++d.idle.wakeTxCount;
+            else
+                done.finish(d.wakeTx, ws, 0);
+        }
+        if (done.used == 0) {
+            Guard g(d);
+            if (d.wakeTx.req) {
+                if (d.write.req || d.moving || d.failed || !d.port.stats.clock)
+                    done.finish(d.wakeTx, STATUS_DEVICE_NOT_READY, 0);
+                else {
+                    d.write = d.wakeTx;
+                    d.wakeTx = {};
+                    d.idle.touch(now());
+                    runPump = true;
+                }
+            }
+        }
+    }
+    done.complete();
+    if (runPump)
+        pump(d);
 }
 BOOLEAN gpioWake(WDFINTERRUPT irq, ULONG) {
     auto &d = *context(WdfInterruptGetDevice(irq));
     if (!InterlockedExchange(&d.wakeArmed, 0))
         return TRUE;
+    InterlockedExchange(&d.wakePending, 1);
     InterlockedIncrement(&d.wakeCount);
-    WdfInterruptQueueWorkItemForIsr(irq);
+    if (d.wakeUseFallback && d.wakeFallbackWork)
+        WdfWorkItemEnqueue(d.wakeFallbackWork);
+    else
+        WdfInterruptQueueWorkItemForIsr(irq);
     return TRUE;
 }
-void wakeWork(WDFINTERRUPT irq, WDFOBJECT) {
-    auto &d = *context(WdfInterruptGetDevice(irq));
-    Passive lock(d);
-    if (d.opened && d.resume && d.port.state == 8)
-        (void)switchPort(d, 1);
+void wakeWorkRun(Device &d) {
+    bool runPump = false;
+    {
+        Passive lock(d);
+        setWakeActive(d, false);
+        if (d.opened && d.resume && d.port.state == 8) {
+            NTSTATUS ws = switchPort(d, 1);
+            if (NT_SUCCESS(ws)) {
+                Guard g(d);
+                if (shouldSignalWakeEvent1(d.port.mask)) {
+                    d.port.signal(rxEvent1);
+                    runPump = true;
+                }
+            }
+        }
+    }
+    if (runPump)
+        pump(d);
+}
+void wakeWork(WDFINTERRUPT irq, WDFOBJECT) { wakeWorkRun(*context(WdfInterruptGetDevice(irq))); }
+void wakeFallbackFn(WDFWORKITEM item) {
+    wakeWorkRun(*context(static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(item))));
 }
 
 template <class T> bool input(WDFREQUEST r, T &value) {
@@ -647,10 +928,45 @@ NTSTATUS control(Device &d, WDFREQUEST r, ULONG code, size_t &count, Done &done)
         return result;
     }
     }
+    if (code == IOCTL_SERIAL_SET_WAIT_MASK || code == IOCTL_SERIAL_GET_MODEMSTATUS ||
+        code == IOCTL_SERIAL_SET_MODEM_CONTROL || code == IOCTL_SERIAL_SET_RTS ||
+        code == IOCTL_SERIAL_CLR_RTS || code == IOCTL_SERIAL_SET_BREAK_ON ||
+        code == IOCTL_SERIAL_SET_BREAK_OFF || code == IOCTL_SERIAL_IMMEDIATE_CHAR ||
+        code == IOCTL_SERIAL_XOFF_COUNTER || code == IOCTL_SERIAL_SET_FIFO_CONTROL) {
+        bool needWake = false;
+        U peekMask = 0;
+        const bool isSetMask = (code == IOCTL_SERIAL_SET_WAIT_MASK);
+        const bool haveMask = isSetMask && input(r, peekMask);
+        {
+            Guard lock(d);
+            needWake = isSetMask ? (haveMask && d.idle.shouldWakeForSetWaitMask(
+                                                    d.wake != nullptr, d.opened, d.resume, d.failed,
+                                                    p.state, peekMask))
+                                 : d.idle.shouldWakeForIoctl(d.wake != nullptr, d.opened, d.resume,
+                                                             d.failed, p.state);
+        }
+        if (needWake) {
+            NTSTATUS st = switchPort(d, 1);
+            if (!NT_SUCCESS(st))
+                return st;
+        }
+    }
     Guard lock(d);
-    if (s.clock && code != IOCTL_EPIUART_DIAG && code != QUP_POWER_INFO && code != IOCTL_EPIUART_REGS && !d.clocks.alive())
+    if (s.clock && code != IOCTL_EPIUART_DIAG && code != IOCTL_EPIUART_IDLE_DIAG &&
+        code != QUP_POWER_INFO && code != IOCTL_EPIUART_REGS && !d.clocks.alive())
         return STATUS_DEVICE_POWER_FAILURE;
     switch (code) {
+    case IOCTL_EPIUART_IDLE_DIAG: {
+        EPIUART_IDLE_DIAG diag{};
+        diag.wake_connected = d.wake != nullptr ? 1u : 0u;
+        diag.auto_parked = d.idle.autoParked ? 1u : 0u;
+        diag.auto_park_count = d.idle.autoParkCount;
+        diag.wake_count = U(d.wakeCount);
+        diag.wake_tx_count = d.idle.wakeTxCount;
+        diag.optional_while_active = U(d.clocks.fx.optionalWhileActive);
+        diag.idle_timeout_ms = d.idle.timeoutMs;
+        return output(r, diag, count);
+    }
     case IOCTL_EPIUART_REGS: {
         auto &c = d.clocks;
         WdfInterruptAcquireLock(d.irq);
@@ -737,7 +1053,9 @@ NTSTATUS control(Device &d, WDFREQUEST r, ULONG code, size_t &count, Done &done)
             d.wait = {};
             return st;
         }
-        WdfTimerStart(d.timer, WDF_REL_TIMEOUT_IN_MS(2));
+        if (needsPollTimer(d.write.req != nullptr, d.single, d.read.req != nullptr, d.read.end,
+                           d.read.pos, d.read.interval, d.counter.req != nullptr, d.counter.end))
+            WdfTimerStart(d.timer, WDF_REL_TIMEOUT_IN_MS(2));
         return STATUS_PENDING;
     }
     case IOCTL_SERIAL_GET_MODEMSTATUS:
@@ -902,6 +1220,8 @@ NTSTATUS control(Device &d, WDFREQUEST r, ULONG code, size_t &count, Done &done)
         // Reserved for the serial class extension in ntddser.h. No such class is bound.
         return STATUS_NOT_SUPPORTED;
     default:
+        d.lastUnhandledIoctl = code;
+        ++d.unhandledIoctlCount;
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     return STATUS_SUCCESS;
@@ -937,6 +1257,11 @@ void cleanup(WDFFILEOBJECT file) {
     auto &d = *context(WdfFileObjectGetDevice(file));
     Passive configLock(d);
     d.opened = false;
+    stopIdleTimer(d, true);
+    {
+        Guard lock(d);
+        d.idle.onExplicitOff();
+    }
     if (d.resume) {
         WdfIoQueuePurgeSynchronously(d.writes);
         WdfIoQueuePurgeSynchronously(d.reads);
@@ -994,12 +1319,23 @@ NTSTATUS enter(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto &d = *context(device);
     Passive lock(d);
     d.resume = true;
-    return d.opened ? switchPort(d, 1) : STATUS_SUCCESS;
+    InterlockedExchange(&d.online, 1);
+    if (d.wake)
+        InterlockedExchange(&d.wakeReportedActive, 1);
+    if (d.opened)
+        return switchPort(d, 1);
+    setWakeActive(d, false);
+    return STATUS_SUCCESS;
 }
 NTSTATUS leave(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto &d = *context(device);
+    InterlockedExchange(&d.online, 0);
+    stopIdleTimer(d, true);
     Passive lock(d);
     d.resume = false;
+    InterlockedExchange(&d.wakeArmed, 0);
+    InterlockedExchange(&d.wakePending, 0);
+    setWakeActive(d, false);
     WdfTimerStop(d.timer, TRUE);
     return switchPort(d, 16);
 }
@@ -1007,9 +1343,184 @@ NTSTATUS poweredOff(WDFDEVICE device,WDF_POWER_DEVICE_STATE) {
     context(device)->clocks.fx.exit();
     return STATUS_SUCCESS;
 }
+void diagControl(WDFQUEUE q, WDFREQUEST r, size_t out, size_t in, ULONG code) {
+    if (code != IOCTL_EPIUART_CTRL_DIAG) {
+        WdfRequestComplete(r, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    if (in || out != sizeof(EPIUART_CTRL_DIAG)) {
+        WdfRequestComplete(r, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    EPIUART_CTRL_DIAG *resp = nullptr;
+    NTSTATUS st = WdfRequestRetrieveOutputBuffer(r, sizeof(EPIUART_CTRL_DIAG),
+                                                 reinterpret_cast<void **>(&resp), nullptr);
+    if (!NT_SUCCESS(st)) {
+        WdfRequestComplete(r, st);
+        return;
+    }
+    RtlZeroMemory(resp, sizeof(*resp));
+    resp->version[0] = 1;
+    resp->version[3] = 11;
+    auto &h = hub(WdfIoQueueGetDevice(q));
+    for (U i = 0; i < 2; ++i) {
+        Device *p = nullptr;
+        WdfWaitLockAcquire(h.mutex, nullptr);
+        if (h.ports[i] && !h.removing[i] && ExAcquireRundownProtection(&h.rundown[i]))
+            p = h.ports[i];
+        WdfWaitLockRelease(h.mutex);
+        if (!p)
+            continue;
+        auto &o = resp->port[i];
+        const bool isOnline = ReadAcquire(&p->online) != 0;
+        const U voteVal = isOnline ? p->clocks.vote.read(8) : 0u;
+        {
+            Guard g(*p);
+            const auto &s = p->port.stats;
+            const auto &fx = p->clocks.fx;
+            o.present = 1;
+            o.online = isOnline ? 1u : 0u;
+            o.se = s.se;
+            o.clock = s.clock;
+            o.state = p->port.state;
+            o.opened = p->opened ? 1u : 0u;
+            o.failed = p->failed ? 1u : 0u;
+            o.wake_connected = p->wake != nullptr ? 1u : 0u;
+            o.wake_create_status = p->wakeCreateStatus;
+            o.wake_retry_status = p->wakeRetryStatus;
+            o.wake_fallback_status = p->wakeFallbackStatus;
+            o.wake_raw_flags = p->wakeRawFlags;
+            o.wake_tr_flags = p->wakeTrFlags;
+            o.wake_vector = p->wakeVector;
+            o.wake_level = p->wakeLevel;
+            o.wake_passive = p->wakePassive ? 1u : 0u;
+            o.wake_armed = U(ReadNoFence(&p->wakeArmed));
+            o.wake_reported_active = U(ReadNoFence(&p->wakeReportedActive));
+            o.auto_parked = p->idle.autoParked ? 1u : 0u;
+            o.auto_park_count = p->idle.autoParkCount;
+            o.wake_count = U(ReadNoFence(&p->wakeCount));
+            o.wake_tx_count = p->idle.wakeTxCount;
+            o.optional_while_active = U(ReadNoFence(&fx.optionalWhileActive));
+            o.idle_timeout_ms = p->idle.timeoutMs;
+            o.f0_active = fx.info.f0_active;
+            o.pofx_registered = fx.info.pofx_registered;
+            o.pstate_idx = fx.info.pstate_idx;
+            o.pstate_status = fx.info.pstate_status;
+            o.pending_read = (p->read.req || p->wakeRead.req) ? 1u : 0u;
+            o.pending_write = (p->write.req || p->wakeTx.req) ? 1u : 0u;
+            o.pending_wait = p->wait.req ? 1u : 0u;
+            o.wait_mask = p->port.mask;
+            o.wait_events = p->port.events;
+            o.last_unhandled_ioctl = p->lastUnhandledIoctl;
+            o.unhandled_ioctl_count = p->unhandledIoctlCount;
+            o.last_off_status = p->lastOffStatus;
+            o.off_fail_count = p->offFailCount;
+            o.last_stage = U(p->port.stage);
+            o.baud = s.baud;
+            o.root = s.root;
+            o.vote = voteVal;
+            o.tx = s.tx;
+            o.rx = s.rx;
+            o.irq = s.irq;
+            o.off = s.off;
+            o.on = s.on;
+            o.queued = s.queued;
+            o.errors = s.errors;
+            o.overrun = s.overrun;
+            o.framing = s.framing;
+            o.parity = s.parity;
+            o.trips = p->budget.trips;
+            o.empty = p->history.empty;
+            o.lost = p->history.lost;
+        }
+        ExReleaseRundownProtection(&h.rundown[i]);
+    }
+    WdfRequestCompleteWithInformation(r, STATUS_SUCCESS, sizeof(EPIUART_CTRL_DIAG));
+}
+NTSTATUS publishDiag(WDFDEVICE dev, Device &d) {
+    auto &h = hub(dev);
+    WdfWaitLockAcquire(h.mutex, nullptr);
+    const U idx = d.hubIdx;
+    NTSTATUS st = STATUS_SUCCESS;
+    if (h.ports[idx]) {
+        st = STATUS_DEVICE_BUSY;
+    } else {
+        if (!h.diag) {
+            DECLARE_CONST_UNICODE_STRING(name, EPIUART_DIAG_NAME);
+            DECLARE_CONST_UNICODE_STRING(link, EPIUART_DIAG_LINK);
+            auto init = WdfControlDeviceInitAllocate(WdfDeviceGetDriver(dev), &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
+            if (!init)
+                st = STATUS_INSUFFICIENT_RESOURCES;
+            else {
+                WdfDeviceInitSetExclusive(init, FALSE);
+                WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+                WDF_OBJECT_ATTRIBUTES attr;
+                WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+                attr.ExecutionLevel = WdfExecutionLevelPassive;
+                st = WdfDeviceInitAssignName(init, &name);
+                WDFDEVICE diag = nullptr;
+                if (NT_SUCCESS(st))
+                    st = WdfDeviceCreate(&init, &attr, &diag);
+                if (init)
+                    WdfDeviceInitFree(init);
+                if (NT_SUCCESS(st)) {
+                    WDF_IO_QUEUE_CONFIG cfg;
+                    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchParallel);
+                    cfg.PowerManaged = WdfFalse;
+                    cfg.EvtIoDeviceControl = diagControl;
+                    st = WdfIoQueueCreate(diag, &cfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+                    if (NT_SUCCESS(st))
+                        st = WdfDeviceCreateSymbolicLink(diag, &link);
+                    if (NT_SUCCESS(st)) {
+                        WdfControlFinishInitializing(diag);
+                        h.diag = diag;
+                    } else {
+                        WdfObjectDelete(diag);
+                    }
+                }
+            }
+        }
+        if (NT_SUCCESS(st)) {
+            ExReInitializeRundownProtection(&h.rundown[idx]);
+            h.removing[idx] = false;
+            h.ports[idx] = &d;
+            d.published = true;
+        }
+    }
+    WdfWaitLockRelease(h.mutex);
+    return st;
+}
 NTSTATUS release(WDFDEVICE device, WDFCMRESLIST) {
     auto &d = *context(device);
+    InterlockedExchange(&d.online, 0);
+    if (d.published) {
+        auto &h = hub(device);
+        const U idx = d.hubIdx;
+        WdfWaitLockAcquire(h.mutex, nullptr);
+        h.removing[idx] = true;
+        WdfWaitLockRelease(h.mutex);
+        ExWaitForRundownProtectionRelease(&h.rundown[idx]);
+        WDFDEVICE remove = nullptr;
+        WdfWaitLockAcquire(h.mutex, nullptr);
+        h.ports[idx] = nullptr;
+        d.published = false;
+        if (!h.ports[0] && !h.ports[1]) {
+            remove = h.diag;
+            h.diag = nullptr;
+        }
+        WdfWaitLockRelease(h.mutex);
+        if (remove)
+            WdfObjectDelete(remove);
+    }
+    d.clocks.fx.onOptional = nullptr;
+    stopIdleTimer(d, true);
     WdfTimerStop(d.timer, TRUE);
+    if (d.idleWork)
+        WdfWorkItemFlush(d.idleWork);
+    if (d.wakeTxWork)
+        WdfWorkItemFlush(d.wakeTxWork);
+    if (d.wakeFallbackWork)
+        WdfWorkItemFlush(d.wakeFallbackWork);
     d.moving = true;
     if (d.wake) {
         WdfObjectDelete(d.wake);
@@ -1060,7 +1571,8 @@ NTSTATUS linkPort(WDFDEVICE device, Device &d) {
 NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     auto &d = *context(device);
     const qup::SeDescriptor *desc = nullptr;
-    ULONG irq = MAXULONG, wake = MAXULONG;
+    ULONG irq = MAXULONG;
+    WakeIrqChoice wakeChoice = {MAXULONG, false, false};
     for (ULONG i = 0; i < WdfCmResourceListGetCount(translated); ++i) {
         auto r = WdfCmResourceListGetDescriptor(raw, i),
              t = WdfCmResourceListGetDescriptor(translated, i);
@@ -1079,10 +1591,14 @@ NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
         if (t->Type == CmResourceTypeInterrupt && r->Type == CmResourceTypeInterrupt) {
             if (r->u.Interrupt.Vector == 638 || r->u.Interrupt.Vector == 640)
                 irq = i;
-            else if (t->Flags & CM_RESOURCE_INTERRUPT_LATCHED)
-                wake = i;
+            else {
+                const bool isBt = (d.clocks.fx.node == pep::Node::UAR8);
+                const bool isLatched = (t->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0;
+                wakeChoice = pickWakeIrq(isBt, wakeChoice.index, wakeChoice.latched, i, isLatched);
+            }
         }
     }
+    const ULONG wake = wakeChoice.index;
     if (!desc || irq == MAXULONG ||
         WdfCmResourceListGetDescriptor(raw, irq)->u.Interrupt.Vector != desc->gsi)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1106,35 +1622,68 @@ NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     NTSTATUS status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &d.irq);
     if (!NT_SUCCESS(status))
         return status;
-    if (wake != MAXULONG && desc->local_se == 7) {
+    d.wakeCreateStatus = U(STATUS_NOT_FOUND);
+    d.wakeRetryStatus = U(STATUS_NOT_FOUND);
+    d.wakeFallbackStatus = U(STATUS_NOT_FOUND);
+    d.wakeUseFallback = false;
+    if (wakeChoice.found && wake != MAXULONG && desc->local_se == 7) {
         auto wr = WdfCmResourceListGetDescriptor(raw, wake);
         auto wt = WdfCmResourceListGetDescriptor(translated, wake);
+        d.wakeRawFlags = wr->Flags;
+        d.wakeTrFlags = wt->Flags;
+        d.wakeVector = wr->u.Interrupt.Vector;
+        d.wakeLevel = wt->u.Interrupt.Level;
+        d.wakeIsLevel = (wt->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0;
         WDF_INTERRUPT_CONFIG_INIT(&ic, gpioWake, nullptr);
-        ic.PassiveHandling = (wt->u.Interrupt.Level == PASSIVE_LEVEL) ? TRUE : FALSE;
+        const BOOLEAN primaryPassive = (wt->u.Interrupt.Level == PASSIVE_LEVEL) ? TRUE : FALSE;
+        ic.PassiveHandling = primaryPassive;
         ic.EvtInterruptWorkItem = wakeWork;
         ic.InterruptRaw = wr;
         ic.InterruptTranslated = wt;
         status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &d.wake);
+        d.wakeCreateStatus = U(status);
+        d.wakePassive = primaryPassive != FALSE;
         if (!NT_SUCCESS(status)) {
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                        "EpiUart: wake WdfInterruptCreate failed 0x%08X (rawF=0x%X trF=0x%X lvl=%lu)\n",
                        status, wr->Flags, wt->Flags, wt->u.Interrupt.Level);
             // Retry with alternate IRQL handling if framework rejected passive/DIRQL mismatch.
             WDF_INTERRUPT_CONFIG_INIT(&ic, gpioWake, nullptr);
-            ic.PassiveHandling = (wt->u.Interrupt.Level == PASSIVE_LEVEL) ? FALSE : TRUE;
+            const BOOLEAN altPassive = primaryPassive ? FALSE : TRUE;
+            ic.PassiveHandling = altPassive;
             ic.EvtInterruptWorkItem = wakeWork;
             ic.InterruptRaw = wr;
             ic.InterruptTranslated = wt;
             status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &d.wake);
+            d.wakeRetryStatus = U(status);
+            d.wakePassive = altPassive != FALSE;
+            if (!NT_SUCCESS(status) && primaryPassive && d.wakeFallbackWork) {
+                // Retry passive-level interrupt without EvtInterruptWorkItem, using dedicated work item.
+                WDF_INTERRUPT_CONFIG_INIT(&ic, gpioWake, nullptr);
+                ic.PassiveHandling = TRUE;
+                ic.EvtInterruptWorkItem = nullptr;
+                ic.InterruptRaw = wr;
+                ic.InterruptTranslated = wt;
+                status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &d.wake);
+                d.wakeFallbackStatus = U(status);
+                if (NT_SUCCESS(status)) {
+                    d.wakePassive = true;
+                    d.wakeUseFallback = true;
+                }
+            }
             if (!NT_SUCCESS(status)) {
                 DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                            "EpiUart: wake WdfInterruptCreate retry failed 0x%08X (continuing without GPIO wake)\n",
                            status);
                 d.wake = nullptr;
+                d.wakePassive = false;
             }
         }
     }
-    return linkPort(device, d);
+    status = linkPort(device, d);
+    if (!NT_SUCCESS(status))
+        return status;
+    return publishDiag(device, d);
 }
 NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     WdfDeviceInitSetExclusive(init, TRUE);
@@ -1172,12 +1721,21 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(status) || type != DEVPROP_TYPE_STRING || bytes < 2 || bytes > sizeof(id) ||
         bytes % sizeof(WCHAR) || id[bytes / 2 - 1]) return STATUS_NOT_SUPPORTED;
     auto &fx = d.clocks.fx;
-    if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\6")) fx.node = pep::Node::UARD;
-    else if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\8")) fx.node = pep::Node::UAR8;
-    else return STATUS_NOT_SUPPORTED;
+    if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\6")) {
+        fx.node = pep::Node::UARD;
+        d.hubIdx = 0;
+    } else if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\8")) {
+        fx.node = pep::Node::UAR8;
+        d.hubIdx = 1;
+    } else {
+        return STATUS_NOT_SUPPORTED;
+    }
     status = pep::registerNode(device, fx.node, fx.info);
     if (!NT_SUCCESS(status)) return status;
     KeInitializeSpinLock(&d.spin);
+    d.idle.init(now(), kIdleParkMs);
+    fx.userCtx = &d;
+    fx.onOptional = onPowerNotRequired;
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = device;
     status = WdfWaitLockCreate(&attr, &d.config);
@@ -1187,6 +1745,29 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     WDF_TIMER_CONFIG_INIT(&timer, timeout);
     timer.AutomaticSerialization = FALSE;
     status = WdfTimerCreate(&timer, &attr, &d.timer);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_TIMER_CONFIG idleCfg;
+    WDF_TIMER_CONFIG_INIT(&idleCfg, idleTimeout);
+    idleCfg.AutomaticSerialization = FALSE;
+    idleCfg.UseHighResolutionTimer = WdfFalse;
+    status = WdfTimerCreate(&idleCfg, &attr, &d.idleTimer);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_WORKITEM_CONFIG workCfg;
+    WDF_WORKITEM_CONFIG_INIT(&workCfg, idleWorkFn);
+    workCfg.AutomaticSerialization = FALSE;
+    status = WdfWorkItemCreate(&workCfg, &attr, &d.idleWork);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_WORKITEM_CONFIG_INIT(&workCfg, wakeTxWorkFn);
+    workCfg.AutomaticSerialization = FALSE;
+    status = WdfWorkItemCreate(&workCfg, &attr, &d.wakeTxWork);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_WORKITEM_CONFIG_INIT(&workCfg, wakeFallbackFn);
+    workCfg.AutomaticSerialization = FALSE;
+    status = WdfWorkItemCreate(&workCfg, &attr, &d.wakeFallbackWork);
     if (!NT_SUCCESS(status))
         return status;
     WDF_IO_QUEUE_CONFIG q;
@@ -1219,5 +1800,17 @@ extern "C" DRIVER_INITIALIZE DriverEntry;
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     WDF_DRIVER_CONFIG cfg;
     WDF_DRIVER_CONFIG_INIT(&cfg, add);
-    return WdfDriverCreate(driver, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    WDF_OBJECT_ATTRIBUTES driverAttr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&driverAttr, Hub);
+    WDFDRIVER wdfDriver = nullptr;
+    NTSTATUS st = WdfDriverCreate(driver, path, &driverAttr, &cfg, &wdfDriver);
+    if (!NT_SUCCESS(st))
+        return st;
+    auto &h = *registry(wdfDriver);
+    ExInitializeRundownProtection(&h.rundown[0]);
+    ExInitializeRundownProtection(&h.rundown[1]);
+    WDF_OBJECT_ATTRIBUTES lockAttr;
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttr);
+    lockAttr.ParentObject = wdfDriver;
+    return WdfWaitLockCreate(&lockAttr, &h.mutex);
 }

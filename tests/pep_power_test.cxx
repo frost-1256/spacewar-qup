@@ -138,6 +138,8 @@ struct Atomic {
         return true;
     }
     static void add(volatile int32_t &v, int n) { v += n; }
+    static void store(volatile int32_t &v, U val) { v = int32_t(val); }
+    static void andNot(volatile int32_t &v, U mask) { v &= ~int32_t(mask); }
 };
 // This fake deliberately cannot compile a write or an RMW.
 struct ReadOnly {
@@ -168,8 +170,143 @@ static void powerPolicy() {
     deactivate(s,[&]{--refs[0];});
     assert(!refs[0] && !refs[1]);
 }
+static void leaseCycleTests() {
+    struct MockOps {
+        Shared &bank;
+        PowerInfo info{};
+        int stopIdleRefs = 0;
+        int stopIdleCalls = 0;
+        int stopIdleAccepted = 0;
+        int resumeIdleCalls = 0;
+        int wakeAcquireCalls = 0;
+        int wakeReleaseCalls = 0;
+        bool inD0 = false;
+        bool removing = false;
+        bool failStopIdle = false;
+        bool pendingStopIdle = false;
+        bool publishOnWake = true;
+        bool failWaitZero = false;
+        LeaseCycle<Atomic, MockOps> *owner = nullptr;
+        bool waitZero(volatile int32_t &g) { return !failWaitZero && g == 0; }
+        bool isRemoving(U) { return removing; }
+        int stopIdle(U w, bool passive) {
+            ++stopIdleCalls;
+            if (failStopIdle) return -1;
+            ++stopIdleAccepted;
+            if (!passive && !inD0) { ++stopIdleRefs; return 1; } // STATUS_PENDING increments refcount
+            if (pendingStopIdle) { ++stopIdleRefs; return 1; }
+            ++stopIdleRefs;
+            if (!inD0) {
+                inD0 = true;
+                if (publishOnWake)
+                    assert(owner->publish(w, info));
+            }
+            return 0;
+        }
+        void resumeIdle(U) {
+            ++resumeIdleCalls;
+            assert(stopIdleRefs > 0);
+            --stopIdleRefs;
+        }
+        bool wakeAcquire(U w) {
+            ++wakeAcquireCalls;
+            return owner->providerAcquire(w, true);
+        }
+        void wakeRelease(U w) {
+            ++wakeReleaseCalls;
+            owner->providerRelease(w);
+        }
+    };
+    PowerInfo s{};
+    s.pep_registered = s.pofx_registered = 1;
+    // 1. publish() never pins D0; idle withdraw() leaves stopIdleRefs == 0 and calls no resumeIdle.
+    Shared bank{};
+    bank.version = 1;
+    MockOps ops{bank, s};
+    LeaseCycle<Atomic, MockOps> cycle{{&bank}, ops};
+    ops.owner = &cycle;
+    ops.inD0 = true;
+    assert(cycle.publish(0, s) && cycle.published && ops.stopIdleRefs == 0 && ops.stopIdleCalls == 0);
+    assert(bank.slot[0].gate == int32_t(online));
+    assert(cycle.withdraw(0) && !cycle.published && !bank.slot[0].gate && ops.resumeIdleCalls == 0);
+    ops.inD0 = false;
+    // 2. Wake from D3 -> acquire -> hold StopIdle -> release -> D3 -> re-wake cycle.
+    for (U iter = 0; iter < 4; ++iter) {
+        bool woke = false;
+        assert(cycle.acquireOrWake(0, true, woke) && woke && ops.inD0 && ops.stopIdleRefs == 1);
+        assert((bank.slot[0].gate & ~online) == 1 && bank.slot[0].count == int32_t(iter + 1));
+        // Second concurrent consumer while in D0 takes fast path (no extra StopIdle!).
+        bool woke2 = false;
+        assert(cycle.acquireOrWake(0, true, woke2) && !woke2 && ops.stopIdleRefs == 1);
+        assert((bank.slot[0].gate & ~online) == 2 && bank.slot[0].count == int32_t(iter + 2));
+        // Release fast consumer, then wake consumer -> refcounts return strictly to 0.
+        cycle.releaseToken(0, woke2);
+        assert(ops.stopIdleRefs == 1 && (bank.slot[0].gate & ~online) == 1);
+        cycle.releaseToken(0, woke);
+        assert(ops.stopIdleRefs == 0 && bank.slot[0].gate == int32_t(online));
+        // Idle timeout fires -> withdraw() succeeds cleanly, device returns to D3.
+        assert(cycle.withdraw(0) && !cycle.published && !bank.slot[0].gate);
+        ops.inD0 = false;
+        iter++; // step by 2 since two leases acquired per iteration
+    }
+    assert(ops.stopIdleAccepted == ops.resumeIdleCalls && ops.stopIdleRefs == 0);
+    // 3. Non-PASSIVE caller while in D3 fails cleanly with 0 leaked refs.
+    bool woke = false;
+    assert(!cycle.acquireOrWake(0, false, woke) && !woke && ops.stopIdleRefs == 0);
+    assert(!cycle.providerAcquire(0, false) && ops.stopIdleRefs == 0);
+    // 4. STATUS_PENDING at elevated IRQL calls resumeIdle immediately and leaves 0 leaked refs.
+    ops.inD0 = true;
+    ops.pendingStopIdle = true;
+    assert(!cycle.providerAcquire(0, false) && ops.stopIdleRefs == 0);
+    ops.pendingStopIdle = false;
+    // 5. stopIdle failure leaves gate 0 and stopIdleRefs 0.
+    ops.inD0 = false;
+    ops.failStopIdle = true;
+    assert(!cycle.acquireOrWake(0, true, woke) && !woke && !bank.slot[0].gate && ops.stopIdleRefs == 0);
+    ops.failStopIdle = false;
+    // 6. Wake brings D0 without online published (e.g. PoFx missing) -> resumes idle and fails cleanly.
+    ops.publishOnWake = false;
+    assert(!cycle.acquireOrWake(0, true, woke) && !woke && !bank.slot[0].gate && ops.stopIdleRefs == 0);
+    ops.publishOnWake = true;
+    // 7. Removing blocks new acquire calls immediately without touching stopIdle.
+    int beforeCalls = ops.stopIdleCalls;
+    ops.removing = true;
+    assert(!cycle.acquireOrWake(0, true, woke) && !woke && ops.stopIdleCalls == beforeCalls);
+    ops.removing = false;
+    // 8. Concurrent fast-path token blocks withdraw until released.
+    ops.failWaitZero = true;
+    ops.inD0 = true;
+    assert(cycle.publish(1, s));
+    bool dw = false;
+    assert(cycle.acquireOrWake(1, true, dw) && !dw);
+    assert(!cycle.withdraw(1)); // online cleared, active token still held
+    assert(!cycle.access.acquire(1)); // new fast-path acquires blocked
+    cycle.releaseToken(1, dw);
+    ops.failWaitZero = false;
+    assert(cycle.withdraw(1) && !cycle.published && !bank.slot[1].gate);
+    assert(ops.stopIdleAccepted == ops.resumeIdleCalls && ops.stopIdleRefs == 0);
+    // Goodix opens its own wrapper-1 file. Explicit release, cleanup and
+    // cleanup during wake must each repay exactly one accepted StopIdle.
+    for (int mode = 0; mode < 3; ++mode) {
+        FileLeases<MockOps> file{};
+        ops.inD0 = false;
+        assert(file.reserve(1) && !file.reserve(1));
+        assert(ops.wakeAcquire(1));
+        if (mode == 2) file.closed = true;
+        if (!file.commit(1, &ops)) ops.wakeRelease(1);
+        assert(!file.reserve(1));
+        if (!mode) file.take(1)->wakeRelease(1);
+        file.closed = true;
+        if (auto *held = file.take(1)) held->wakeRelease(1);
+        assert(!file.take(1) && !file.reserve(1));
+        assert(!ops.stopIdleRefs && ops.stopIdleAccepted == ops.resumeIdleCalls);
+        assert(cycle.withdraw(1));
+    }
+    puts("Power lease D0/D3 cycle tests passed");
+}
 int main() {
     powerPolicy();
+    leaseCycleTests();
     packages();
     Byte buf[4096];
     PowerInfo s{};

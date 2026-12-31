@@ -69,6 +69,7 @@ struct Resources {
 struct Power {
     qup::VotePage vote;
     pep::Bank wrapper;
+    HANDLE wakeHandle;
     bool leased;
     Page gcc, core;
     bool held, wrapperOnly;
@@ -82,7 +83,7 @@ struct Power {
     }
     bool acquire(bool wrapperOnlyRequest = false) {
         wrapperOnly = wrapperOnlyRequest;
-        if (!leased) leased = wrapper.acquire(1);
+        if (!leased) leased = wrapper.acquire(1, wakeHandle);
         if (!leased) return false;
         held = true;
         for (U j = 0; j < 1000; j++) {
@@ -95,7 +96,7 @@ struct Power {
     void drop() {
         held = false;
         if (leased) {
-            wrapper.release(1);
+            wrapper.release(1, wakeHandle);
             leased = false;
         }
     }

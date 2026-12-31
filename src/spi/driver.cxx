@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Independent SP14 controller based on reverse engineering (EpiSpi 1.0.0.6).
+// Independent SP14 controller based on reverse engineering (EpiSpi 1.0.0.7).
 #include "../core/spi_kmdf.hxx"
 #include <reshub.h>
 #include <spbcx.h>

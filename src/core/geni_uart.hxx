@@ -12,7 +12,7 @@ using Byte = uint8_t;
 // Arm TX watermark only while the caller still has data to supply.
 constexpr U pioIrqs = 12, masterIrqs = 0xb3c0180f, secondaryIrqs = 0x0f007e0f;
 constexpr U txFaults = 0x3000000e, txWatermark = 1u << 30;
-constexpr U capacity = 32768, rxchar = 1, txempty = 4, ctsChange = 8, err = 128;
+constexpr U capacity = 32768, rxchar = 1, txempty = 4, ctsChange = 8, err = 128, rxEvent1 = 0x800;
 // UAR8 pulls are the measured active/sleep values. UARD uses TX no pull, RX up.
 constexpr U pinCtl(bool bt, U index, bool active) {
     U pull = bt ? (index == 0 || index == 3 ? 1u : 0u) : (index ? 3u : 0u);
@@ -148,6 +148,7 @@ struct Port {
         ring[(head + count++) & (capacity - 1)] = b;
         stats.queued = count;
         signal(rxchar);
+        signal(rxEvent1);
         if (count == capacity * 4 / 5)
             signal(1024);
     }

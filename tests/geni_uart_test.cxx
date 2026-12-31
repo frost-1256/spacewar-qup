@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../src/core/geni_uart.hxx"
+#include "../src/core/uart_idle.hxx"
 #include "../src/core/geni_i2c.hxx"
 #include "legacy_vote_model.hxx"
 #include <cassert>
@@ -503,7 +504,145 @@ static void storm() {
     snapshotSerial(f,true,r);
     assert(r.valid && r.ser_m_clk==17 && r.rx_fifo_status==0xf0000001 && f.rxWords==1);
 }
+static void idleParkTests() {
+    // 1. Inactivity park 1 -> 8, wake on TX, park 1 -> 8, wake on GPIO, explicit OFF, no-wake UARD.
+    Model f;
+    Port p = {};
+    p.init(true);
+    IdlePolicy idle = {};
+    idle.init(100, kIdleParkMs);
+    assert(p.power(f, f, 1) && f.active && p.state == 1);
+    idle.onActive(100, true);
+    // Activity resets deadline; cannot park at 1099 ms.
+    assert(idle.evaluate(1099, true, true, true, false, false, p.state, false, false, false, 0, false) == 1);
+    idle.touch(500);
+    assert(idle.evaluate(1499, true, true, true, false, false, p.state, false, false, false, 0, false) == 1);
+    // Busy/RX/single/paused/failed/closed/suspended block parking.
+    assert(idle.evaluate(2000, true, true, true, false, false, p.state, true, false, false, 0, false) == ~0u);
+    assert(idle.evaluate(2000, true, true, true, false, false, p.state, false, true, false, 0, false) == ~0u);
+    assert(idle.evaluate(2000, true, true, true, false, false, p.state, false, false, true, 0, false) == ~0u);
+    assert(idle.evaluate(2000, true, true, true, false, false, p.state, false, false, false, 1, false) == ~0u);
+    assert(idle.evaluate(2000, true, true, true, false, false, p.state, false, false, false, 0, true) == ~0u);
+    assert(idle.evaluate(2000, true, false, true, false, false, p.state, false, false, false, 0, false) == ~0u);
+    assert(idle.evaluate(2000, true, true, false, false, false, p.state, false, false, false, 0, false) == ~0u);
+    assert(idle.evaluate(2000, true, true, true, true, false, p.state, false, false, false, 0, false) == ~0u);
+    // Never park when wake == nullptr (UARD / COM1 or missing wake IRQ), even after 100s!
+    assert(idle.evaluate(100000, false, true, true, false, false, p.state, false, false, false, 0, false) == ~0u);
+    // Eligible at 1500 ms (500 + 1000).
+    assert(idle.evaluate(1500, true, true, true, false, false, p.state, false, false, false, 0, false) == 0);
+    // While inProgress, TX wakes and RX defers instead of failing.
+    idle.inProgress = true;
+    assert(idle.shouldWakeForTx(true, true, true, false, 1));
+    assert(idle.shouldDeferRead(true, true, true, false));
+    // Park succeeds: state 1 -> 8, pins sleep, clock off, autoParked true, autoParkCount == 1.
+    assert(p.power(f, f, 8) && !f.active && !f.vote && !p.stats.clock && p.state == 8);
+    idle.onParkComplete(true);
+    assert(idle.autoParked && !idle.inProgress && idle.autoParkCount == 1);
+    assert(!idle.shouldWakeForIoctl(false, true, true, false, p.state));
+    assert(idle.shouldWakeForIoctl(true, true, true, false, p.state));
+    assert(idle.shouldWakeForTx(true, true, true, false, p.state));
+    // TX wakes 8 -> 1.
+    assert(p.power(f, f, 1) && f.active && p.state == 1 && p.stats.clock);
+    idle.onActive(1600, true);
+    ++idle.wakeTxCount;
+    assert(!idle.autoParked && idle.wakeTxCount == 1 && idle.lastActivityMs == 1600);
+    // Second idle park 1 -> 8 -> GPIO wake 8 -> 1.
+    assert(idle.evaluate(2600, true, true, true, false, false, p.state, false, false, false, 0, false) == 0);
+    idle.inProgress = true;
+    assert(p.power(f, f, 8) && !f.active && p.state == 8);
+    idle.onParkComplete(true);
+    assert(idle.autoParkCount == 2 && idle.autoParked);
+    assert(p.power(f, f, 1) && f.active && p.state == 1);
+    idle.onActive(3000, true);
+    assert(!idle.autoParked && idle.lastActivityMs == 3000);
+    // Explicit EPIUART_OFF clears autoParked so TX does NOT auto-wake.
+    assert(p.power(f, f, 8) && p.state == 8);
+    idle.onExplicitOff();
+    assert(!idle.autoParked && !idle.shouldWakeForTx(true, true, true, false, p.state));
+    assert(!idle.shouldWakeForIoctl(true, true, true, false, p.state));
+    // Failed park keeps autoParked false and doesn't increment count.
+    assert(p.power(f, f, 1) && p.state == 1);
+    idle.onActive(4000, true);
+    idle.inProgress = true;
+    idle.onParkComplete(false);
+    assert(!idle.autoParked && !idle.inProgress && idle.autoParkCount == 2);
+    // No-wake port never parks or wakes via auto-park.
+    assert(!idle.shouldWakeForTx(false, true, true, false, 8));
+    assert(!idle.shouldDeferRead(false, true, true, false));
+    // SET_WAIT_MASK(0) must NOT wake an auto-parked port; SET_WAIT_MASK(0x800) MUST wake it.
+    assert(p.power(f, f, 8) && p.state == 8);
+    idle.onActive(5000, true);
+    idle.inProgress = true;
+    idle.onParkComplete(true);
+    assert(idle.autoParked && p.state == 8);
+    assert(!idle.shouldWakeForSetWaitMask(true, true, true, false, 8, 0));
+    assert(idle.shouldWakeForSetWaitMask(true, true, true, false, 8, rxEvent1));
+    assert(!idle.shouldWakeForSetWaitMask(false, true, true, false, 8, rxEvent1));
+    // Explicit OFF failure on transient TxBusy with live clock must NOT wedge failed=true.
+    assert(!IdlePolicy::shouldFailOnOffError(false, true, true));
+    assert(IdlePolicy::shouldFailOnOffError(false, true, false));
+    assert(IdlePolicy::shouldFailOnOffError(false, false, true));
+    assert(!IdlePolicy::shouldFailOnOffError(true, false, true));
+    // Wake IRQ selection: accepts level-triggered GPIO wake IRQ on UAR8, prefers latched when multiple exist,
+    // and ignores extra IRQs on UARD.
+    {
+        WakeIrqChoice c = {~0u, false, false};
+        c = pickWakeIrq(true, c.index, c.latched, 2, false);
+        assert(c.found && c.index == 2 && !c.latched);
+        c = pickWakeIrq(true, c.index, c.latched, 3, true);
+        assert(c.found && c.index == 3 && c.latched);
+        c = pickWakeIrq(true, c.index, c.latched, 4, false);
+        assert(c.found && c.index == 3 && c.latched);
+        WakeIrqChoice uard = {~0u, false, false};
+        uard = pickWakeIrq(false, uard.index, uard.latched, 2, true);
+        assert(!uard.found && uard.index == ~0u);
+    }
+    // SERIAL_EV_EVENT1 (0x800) wake protocol matching QcBluetooth RxActivityThread & UartWaitWakeWorkerThread.
+    {
+        Model fm;
+        Port pm = {};
+        pm.init(true);
+        assert(pm.power(fm, fm, 1));
+        assert(!shouldSignalWakeEvent1(0));
+        assert(!shouldSignalWakeEvent1(0x7ff));
+        assert(shouldSignalWakeEvent1(0x800));
+        assert(shouldSignalWakeEvent1(0x801));
+        // Byte arriving between SET_WAIT_MASK(0x800) and EPIUART_OFF latches exact 0x800 for WAIT_ON_MASK.
+        pm.setMask(rxEvent1);
+        fm.rxWords = 1;
+        fm.tail = 1;
+        assert(pm.drain(fm, 1u << 27));
+        assert(pm.take() == rxEvent1);
+        assert(pm.take() == 0);
+        // Existing 0x7ff mask never receives 0x800 leakage.
+        pm.setMask(0x7ff);
+        fm.rxWords = 1;
+        fm.tail = 1;
+        assert(pm.drain(fm, 1u << 27));
+        assert((pm.take() & rxEvent1) == 0);
+        // GPIO wake from state 8 -> 1 signals exact 0x800 when mask contains rxEvent1.
+        pm.setMask(rxEvent1);
+        assert(pm.power(fm, fm, 8) && pm.state == 8);
+        assert(pm.power(fm, fm, 1) && pm.state == 1);
+        if (shouldSignalWakeEvent1(pm.mask))
+            pm.signal(rxEvent1);
+        assert(pm.take() == rxEvent1);
+    }
+    // Poll timer suppression: timeout-less read/wait must NOT spin a 2 ms poll timer.
+    assert(!needsPollTimer(false, false, false, 0, 0, 0, false, 0));
+    assert(!needsPollTimer(false, false, true, 0, 0, 0, false, 0));
+    assert(!needsPollTimer(false, false, true, 0, 0, 10, false, 0));
+    assert(needsPollTimer(false, false, true, 0, 1, 10, false, 0));
+    assert(needsPollTimer(false, false, true, 40, 0, 0, false, 0));
+    assert(needsPollTimer(true, false, false, 0, 0, 0, false, 0));
+    assert(needsPollTimer(false, true, false, 0, 0, 0, false, 0));
+    assert(needsPollTimer(false, false, false, 0, 0, 0, true, 50));
+    assert(!needsPollTimer(false, false, false, 0, 0, 0, true, 0));
+    static_assert(sizeof(EPIUART_CTRL_DIAG) > sizeof(EPIUART_PORT_DIAG) * 2);
+    puts("UART idle-park tests passed");
+}
 int main() {
+    idleParkTests();
     storm();
     reopen();
     loopbackDelta();

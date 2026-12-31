@@ -231,6 +231,14 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(st))
         return st;
     auto &d = *get(dev);
+    // QGP0 has no work. QGP1 reconnects interrupts and reselects its slot on entry.
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+    idle.DxState = PowerDeviceD3;
+    idle.IdleTimeout = 1000;
+    st = WdfDeviceAssignS0IdleSettings(dev, &idle);
+    if (!NT_SUCCESS(st))
+        return st;
     if (Resources::matchesQgp0(dev)) {
         // DSDT I2C2 (_UID=2) lists \_SB.QGP0 in _DEP. Keep QGP0 started as a
         // strictly passive zero-MMIO / zero-IRQ / zero-DMA ACPI dependency stub
@@ -261,6 +269,7 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     }
     WDF_IO_QUEUE_CONFIG queue;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
+    queue.PowerManaged = WdfTrue;
     queue.EvtIoInternalDeviceControl = internal;
     st = WdfIoQueueCreate(dev, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     return NT_SUCCESS(st) ? WdfDeviceCreateDeviceInterface(dev, &GUID_EPIGPI_QUP1_V1, nullptr) : st;

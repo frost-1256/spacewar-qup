@@ -7,7 +7,7 @@ int wmain(int argc, wchar_t **argv) {
     bool watch = argc == 3 && !wcscmp(argv[1], L"watch");
     int n = watch ? _wtoi(argv[2]) : 1;
     if ((!watch && (argc != 2 || wcscmp(argv[1], L"info"))) || n < 1 || n > 86400) {
-        puts("epispi-test 1.0.0.6: info | watch <seconds>");
+        puts("epispi-test 1.0.0.7: info | watch <seconds>");
         return 2;
     }
     HANDLE h = CreateFileW(L"\\\\.\\EpiSpiDiag", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -24,7 +24,7 @@ int wmain(int argc, wchar_t **argv) {
             CloseHandle(h);
             return 1;
         }
-        printf("EpiSpi 1.0.0.6 pep_found=%u pep_registered=%u pep_status=%08X aeob_bytes=%u "
+        printf("EpiSpi 1.0.0.7 pep_found=%u pep_registered=%u pep_status=%08X aeob_bytes=%u "
                "pofx_registered=%u pofx_status=%08X perf_status=%08X perf_count=%u perf_idx=%u perf_hz=%u "
                "online=%u fail_stage=%u admit_flags=%x\n"
                "rates=[%u,%u,%u,%u,%u,%u,%u,%u]\n"

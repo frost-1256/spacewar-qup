@@ -17,6 +17,7 @@ using spbfifo::Segment;
 using spbfifo::pending;
 using spbfifo::cancelled;
 struct Controller {
+    WDFDEVICE dev;
     Device hw;
     PowerInfo pepInfo;
     int expected;
@@ -32,20 +33,67 @@ struct Controller {
     spbfifo::Engine engine;
     SpbStats stats;
     uint64_t elapsed, expiry;
-    bool owned, held, online, published;
+    bool owned, held, online, published, lockPinned;
     uint8_t data[spbfifo::maxTransfer];
     Bus &bus() { return hw.buses[desc->slot]; }
     Lease lease() { return {hw, bus(), *desc, 2}; }
 };
 struct Hub {
     WDFWAITLOCK mutex;
+    // Release must never wait behind a diagnostic holding mutex while waiting
+    // for a controller gate during D0 withdrawal.
+    WDFWAITLOCK files;
     WDFDEVICE diag;
     Controller *ports[2];
+    EX_RUNDOWN_REF rundown[2];
+    bool removing[2];
 };
+using LeaseFile = pep::FileLeases<Controller>;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Controller, get)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Hub, registry)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Target, target)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(LeaseFile, leaseFile)
 Hub &hub(WDFDEVICE d) { return *registry(WdfDeviceGetDriver(d)); }
+
+// Acquire a wrapper D0 lease without holding h.mutex or d.gate across WdfDeviceStopIdle.
+// Both the registry wait lock and synchronous wake require passive dispatch.
+NTSTATUS acquireLease(Hub &h, U w, Controller *&outDev) {
+    outDev = nullptr;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (w >= 2)
+        return STATUS_INVALID_PARAMETER;
+    Controller *d = nullptr;
+    WDFDEVICE dev = nullptr;
+    {
+        Guard m(h.mutex);
+        if (!h.ports[w] || h.removing[w] || !ExAcquireRundownProtection(&h.rundown[w]))
+            return STATUS_DEVICE_NOT_READY;
+        d = h.ports[w];
+        dev = d->dev;
+    }
+    NTSTATUS st = WdfDeviceStopIdle(dev, TRUE);
+    if (!NT_SUCCESS(st)) {
+        ExReleaseRundownProtection(&h.rundown[w]);
+        return st;
+    }
+    if (st == STATUS_PENDING) {
+        WdfDeviceResumeIdle(dev);
+        ExReleaseRundownProtection(&h.rundown[w]);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (!d->hw.power.Access<pep::Atomic>::acquire(w)) {
+        WdfDeviceResumeIdle(dev);
+        ExReleaseRundownProtection(&h.rundown[w]);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    outDev = d;
+    return STATUS_SUCCESS;
+}
+void releaseLease(Hub &h, U w, Controller *d) {
+    d->hw.power.Access<pep::Atomic>::release(w);
+    WdfDeviceResumeIdle(d->dev);
+    ExReleaseRundownProtection(&h.rundown[w]);
+}
 
 // Interrupt lock protects ownership, FIFO state and the pending snapshot.
 // No section access at elevated IRQL. An interrupt left over after handoff
@@ -261,6 +309,10 @@ U transfer(Controller &d, SPBREQUEST r, Target t, const SPB_REQUEST_PARAMETERS &
 void unlockBus(Controller &d) {
     if (d.held) finish(d, d.engine.stretched ? cancelled : 0);
     d.locked = nullptr;
+    if (d.lockPinned) {
+        d.lockPinned = false;
+        WdfDeviceResumeIdle(d.dev);
+    }
 }
 void expire(WDFTIMER timer) {
     auto &d = *get(static_cast<WDFDEVICE>(WdfTimerGetParentObject(timer)));
@@ -293,6 +345,15 @@ NTSTATUS execute(Controller &d, SPBREQUEST r, size_t &bytes) {
         U rc = begin(d, t);
         if (rc) return status(rc);
         if (WdfRequestIsCanceled(r)) return status(finish(d, cancelled));
+        // Request came from SpbCx's power-managed queue so device is already in D0.
+        // Hold StopIdle across LockController..UnlockController so S0 idle cannot tear down the stretch.
+        auto idleSt = WdfDeviceStopIdle(d.dev, FALSE);
+        if (!NT_SUCCESS(idleSt) || idleSt == STATUS_PENDING) {
+            if (idleSt == STATUS_PENDING) WdfDeviceResumeIdle(d.dev);
+            (void)finish(d, cancelled);
+            return idleSt == STATUS_PENDING ? STATUS_DEVICE_NOT_READY : idleSt;
+        }
+        d.lockPinned = true;
         d.locked = owner;
     } else {
         if (d.locked && d.locked != owner) return STATUS_DEVICE_BUSY;
@@ -379,6 +440,44 @@ U probe(Controller &d, WDFREQUEST req, SpbProbe &out, U addr, uint8_t reg, U exp
     return rc;
 }
 NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, size_t &bytes) {
+    if (code == SPB_TEST && in == sizeof(U) && out == sizeof(SpbTest)) {
+        U *input;
+        auto st = WdfRequestRetrieveInputBuffer(r, in, reinterpret_cast<void **>(&input), nullptr);
+        if (!NT_SUCCESS(st)) return st;
+        U slot = *input;
+        if (slot != 0 && slot != 2) return STATUS_INVALID_PARAMETER;
+        SpbTest *test;
+        st = WdfRequestRetrieveOutputBuffer(r, out, reinterpret_cast<void **>(&test), nullptr);
+        if (!NT_SUCCESS(st)) return st;
+        U w = slot / 2;
+        Controller *ptr = nullptr;
+        st = acquireLease(h, w, ptr);
+        if (!NT_SUCCESS(st)) return st;
+        {
+            auto &d = *ptr;
+            Guard g(d.gate);
+            if (!d.online || d.locked)
+                st = STATUS_DEVICE_BUSY;
+            else {
+                RtlZeroMemory(test, out);
+                test->slot = slot;
+                test->count = 1;
+                if (!slot) {
+                    U rc = probe(d, r, test->probe[0], 0x20, 0x70, 2);
+                    if (rc == EPII2C_OK || rc == EPII2C_NACK || rc == EPII2C_PROTOCOL) {
+                        test->count = 2;
+                        probe(d, r, test->probe[1], 0x42, 0, 0xf1);
+                    }
+                } else {
+                    probe(d, r, test->probe[0], 0x28, 0, 0);
+                }
+                if (WdfRequestIsCanceled(r)) st = STATUS_CANCELLED;
+            }
+        }
+        releaseLease(h, w, ptr);
+        if (NT_SUCCESS(st)) bytes = out;
+        return st;
+    }
     Guard registryLock(h.mutex);
     if (code == QUP_POWER_INFO && !in && out == sizeof(PowerPair)) {
         PowerPair *pair;
@@ -406,7 +505,7 @@ NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, siz
         RtlZeroMemory(info, out);
         if (out == sizeof(SpbInfo)) {
             info->version[0] = 1;
-            info->version[3] = 6;
+            info->version[3] = 10;
         }
         for (U i = 0; i < 2; ++i) {
             auto ptr = h.ports[i];
@@ -430,33 +529,6 @@ NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, siz
                 s.dfs = a.read(d.desc->se_cmd_rcgr_off + 20);
             }
         }
-    } else if (code == SPB_TEST && in == sizeof(U) && out == sizeof(SpbTest)) {
-        U *input;
-        auto st = WdfRequestRetrieveInputBuffer(r, in, reinterpret_cast<void **>(&input), nullptr);
-        if (!NT_SUCCESS(st)) return st;
-        U slot = *input;
-        if (slot != 0 && slot != 2) return STATUS_INVALID_PARAMETER;
-        auto ptr = h.ports[slot / 2];
-        if (!ptr) return STATUS_NO_SUCH_DEVICE;
-        auto &d = *ptr;
-        Guard g(d.gate);
-        if (!d.online || d.locked) return STATUS_DEVICE_BUSY;
-        SpbTest *test;
-        st = WdfRequestRetrieveOutputBuffer(r, out, reinterpret_cast<void **>(&test), nullptr);
-        if (!NT_SUCCESS(st)) return st;
-        RtlZeroMemory(test, out);
-        test->slot = slot;
-        test->count = 1;
-        if (!slot) {
-            U rc = probe(d, r, test->probe[0], 0x20, 0x70, 2);
-            if (rc == EPII2C_OK || rc == EPII2C_NACK || rc == EPII2C_PROTOCOL) {
-                test->count = 2;
-                probe(d, r, test->probe[1], 0x42, 0, 0xf1);
-            }
-        } else {
-            probe(d, r, test->probe[0], 0x28, 0, 0);
-        }
-        if (WdfRequestIsCanceled(r)) return STATUS_CANCELLED;
     } else return STATUS_INVALID_PARAMETER;
     bytes = out;
     return STATUS_SUCCESS;
@@ -466,10 +538,66 @@ void control(WDFQUEUE q, WDFREQUEST r, size_t out, size_t in, ULONG code) {
     auto st = diagnostic(hub(WdfIoQueueGetDevice(q)), r, code, in, out, bytes);
     WdfRequestCompleteWithInformation(r, st, bytes);
 }
+void diagInternalControl(WDFQUEUE q, WDFREQUEST r, size_t, size_t in, ULONG code) {
+    if (WdfRequestGetRequestorMode(r) != KernelMode || in != sizeof(U) ||
+        (code != EPII2CSPB_LEASE_ACQUIRE && code != EPII2CSPB_LEASE_RELEASE)) {
+        WdfRequestComplete(r, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    auto fo = WdfRequestGetFileObject(r);
+    auto *lf = fo ? leaseFile(fo) : nullptr;
+    if (!lf) {
+        WdfRequestComplete(r, STATUS_INVALID_HANDLE);
+        return;
+    }
+    U *input = nullptr;
+    auto st = WdfRequestRetrieveInputBuffer(r, sizeof(U), reinterpret_cast<void **>(&input), nullptr);
+    if (!NT_SUCCESS(st) || *input >= 2) {
+        WdfRequestComplete(r, NT_SUCCESS(st) ? STATUS_INVALID_PARAMETER : st);
+        return;
+    }
+    auto &h = hub(WdfIoQueueGetDevice(q));
+    U w = *input;
+    Controller *d = nullptr;
+    if (code == EPII2CSPB_LEASE_ACQUIRE) {
+        {
+            Guard lock(h.files);
+            if (!lf->reserve(w)) st = STATUS_DEVICE_BUSY;
+        }
+        if (NT_SUCCESS(st)) {
+            st = acquireLease(h, w, d);
+            Guard lock(h.files);
+            if (lf->commit(w, d))
+                d = nullptr;
+            else
+                st = STATUS_FILE_CLOSED;
+        }
+    } else {
+        Guard lock(h.files);
+        d = lf->take(w);
+        if (!d) st = STATUS_INVALID_DEVICE_STATE;
+    }
+    // Also undo a successful wake if cleanup raced the blocking acquire.
+    if (d) releaseLease(h, w, d);
+    WdfRequestComplete(r, st);
+}
+void diagCleanup(WDFFILEOBJECT file) {
+    auto *lf = leaseFile(file);
+    auto &h = hub(WdfFileObjectGetDevice(file));
+    Controller *drop[2];
+    {
+        Guard lock(h.files);
+        lf->closed = true;
+        for (U w = 0; w < 2; ++w) drop[w] = lf->take(w);
+    }
+    for (U w = 0; w < 2; ++w)
+        if (drop[w]) releaseLease(h, w, drop[w]);
+}
 NTSTATUS publish(WDFDEVICE dev, Controller &d) {
     auto &h = hub(dev);
     Guard guard(h.mutex);
-    auto &entry = h.ports[d.desc->slot / 2];
+    U idx = d.desc->slot / 2;
+    auto &entry = h.ports[idx];
     if (entry) return STATUS_DEVICE_BUSY;
     if (!h.diag) {
         DECLARE_CONST_UNICODE_STRING(name, SPB_DIAG_NAME);
@@ -477,6 +605,11 @@ NTSTATUS publish(WDFDEVICE dev, Controller &d) {
         auto init = WdfControlDeviceInitAllocate(WdfDeviceGetDriver(dev), &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
         if (!init) return STATUS_INSUFFICIENT_RESOURCES;
         WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+        WDF_FILEOBJECT_CONFIG fileCfg;
+        WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, nullptr, diagCleanup, diagCleanup);
+        WDF_OBJECT_ATTRIBUTES fileAttr;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttr, LeaseFile);
+        WdfDeviceInitSetFileObjectConfig(init, &fileCfg, &fileAttr);
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
         attr.ExecutionLevel = WdfExecutionLevelPassive;
@@ -486,9 +619,11 @@ NTSTATUS publish(WDFDEVICE dev, Controller &d) {
         if (init) WdfDeviceInitFree(init);
         if (!NT_SUCCESS(st)) return st;
         WDF_IO_QUEUE_CONFIG cfg;
-        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchSequential);
+        // Parallel dispatch prevents head-of-line deadlock between concurrent acquire/wake and release.
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchParallel);
         cfg.PowerManaged = WdfFalse;
         cfg.EvtIoDeviceControl = control;
+        cfg.EvtIoInternalDeviceControl = diagInternalControl;
         st = WdfIoQueueCreate(diag, &cfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
         if (NT_SUCCESS(st)) st = WdfDeviceCreateSymbolicLink(diag, &link);
         if (!NT_SUCCESS(st)) {
@@ -498,6 +633,8 @@ NTSTATUS publish(WDFDEVICE dev, Controller &d) {
         WdfControlFinishInitializing(diag);
         h.diag = diag;
     }
+    ExReInitializeRundownProtection(&h.rundown[idx]);
+    h.removing[idx] = false;
     entry = &d;
     d.published = true;
     return STATUS_SUCCESS;
@@ -515,14 +652,14 @@ NTSTATUS enter(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
 // KMDF can register PoFx after the first interrupt-enable callback.
 // Rendezvous without waiting in either callback. Subsequent D0 entries
 // can reuse the registration until KMDF explicitly withdraws it.
-NTSTATUS admit(WDFDEVICE dev, Controller &d) {
+NTSTATUS admit(Controller &d) {
     if (!d.entered || !d.pepInfo.pofx_registered || d.online) return STATUS_SUCCESS;
     if (!d.lease().ready()) return STATUS_DEVICE_NOT_READY;
     if (!d.desc->wrapper) {
         Lease audio{d.hw, d.hw.buses[1], qup::kAllowlistedSes[1], 2};
         if (!audio.ready()) return STATUS_DEVICE_NOT_READY;
     }
-    auto st = d.hw.power.publish(dev, d.desc->wrapper, d.pepInfo);
+    auto st = d.hw.power.publish(d.desc->wrapper, d.pepInfo);
     d.online = NT_SUCCESS(st);
     return st;
 }
@@ -531,37 +668,50 @@ NTSTATUS registered(WDFDEVICE dev, POHANDLE handle) {
     Guard guard(d.gate);
     d.pepInfo.pofx_registered = handle != nullptr;
     d.pepInfo.pofx_status = handle ? 0 : pep::unavailable;
-    return handle ? admit(dev, d) : STATUS_DEVICE_NOT_READY;
+    return handle ? admit(d) : STATUS_DEVICE_NOT_READY;
 }
 void unregistering(WDFDEVICE dev, POHANDLE) {
     auto &d = *get(dev);
     Guard guard(d.gate);
     d.pepInfo.pofx_registered = 0;
     d.online = false;
-    if (d.desc && d.hw.power.pinned)
-        d.pepInfo.pofx_status = U(d.hw.power.withdraw(dev, d.desc->wrapper));
+    if (d.desc && d.hw.power.published)
+        d.pepInfo.pofx_status = U(d.hw.power.withdraw(d.desc->wrapper));
 }
 NTSTATUS online(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
     auto &d = *get(dev);
     Guard guard(d.gate);
     d.entered = true;
-    return admit(dev, d);
+    return admit(d);
 }
-NTSTATUS leave(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
+NTSTATUS leave(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState) {
     auto &d = *get(dev);
+    if (targetState == WdfPowerDeviceD3Final && d.desc) {
+        auto &h = hub(dev);
+        Guard m(h.mutex);
+        U idx = d.desc->slot / 2;
+        if (h.ports[idx] == &d)
+            h.removing[idx] = true;
+    }
     Guard guard(d.gate);
     d.entered = d.online = false;
     unlockBus(d);
-    return d.hw.power.withdraw(dev, d.desc->wrapper);
+    return d.hw.power.withdraw(d.desc->wrapper);
 }
 NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     auto &d = *get(dev);
     if (d.published) {
         auto &h = hub(dev);
+        U idx = d.desc->slot / 2;
+        {
+            Guard guard(h.mutex);
+            h.removing[idx] = true;
+        }
+        ExWaitForRundownProtectionRelease(&h.rundown[idx]);
         WDFDEVICE remove = nullptr;
         {
             Guard guard(h.mutex);
-            h.ports[d.desc->slot / 2] = nullptr;
+            h.ports[idx] = nullptr;
             d.published = false;
             if (!h.ports[0] && !h.ports[1]) {
                 remove = h.diag;
@@ -585,8 +735,8 @@ NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     for (auto &a : d.hw.ahb) a.close();
     d.hw.cores.close();
     d.hw.vote.close();
-    if (d.desc && d.hw.power.pinned) {
-        auto st = d.hw.power.withdraw(dev, d.desc->wrapper);
+    if (d.desc && d.hw.power.published) {
+        auto st = d.hw.power.withdraw(d.desc->wrapper);
         if (!NT_SUCCESS(st)) return st;
     }
     d.hw.power.close();
@@ -655,6 +805,7 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     st = WdfDeviceCreate(&init, &a, &dev);
     if (!NT_SUCCESS(st)) return st;
     auto &d = *get(dev);
+    d.dev = dev;
     WDF_DEVICE_PROPERTY_DATA prop;
     WDF_DEVICE_PROPERTY_DATA_INIT(&prop, &DEVPKEY_Device_InstanceId);
     WCHAR id[128] = {};
@@ -731,7 +882,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT obj, PUNICODE_STRING path) {
     WDFDRIVER driver;
     auto st = WdfDriverCreate(obj, path, &a, &cfg, &driver);
     if (!NT_SUCCESS(st)) return st;
+    auto *h = registry(driver);
+    ExInitializeRundownProtection(&h->rundown[0]);
+    ExInitializeRundownProtection(&h->rundown[1]);
     WDF_OBJECT_ATTRIBUTES_INIT(&a);
     a.ParentObject = driver;
-    return WdfWaitLockCreate(&a, &registry(driver)->mutex);
+    st = WdfWaitLockCreate(&a, &h->mutex);
+    if (!NT_SUCCESS(st)) return st;
+    return WdfWaitLockCreate(&a, &h->files);
 }

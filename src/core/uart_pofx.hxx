@@ -9,6 +9,8 @@ struct Fx {
     bool started;
     Node node;
     volatile LONG optionalWhileActive;
+    void (*onOptional)(void *);
+    void *userCtx;
     static void active(void *, ULONG) {}
     static void idle(void *ctx, ULONG k) { PoFxCompleteIdleCondition(static_cast<Fx *>(ctx)->handle, k); }
     static void state(void *ctx, ULONG k, ULONG) { PoFxCompleteIdleState(static_cast<Fx *>(ctx)->handle, k); }
@@ -19,8 +21,11 @@ struct Fx {
     }
     static void optional(void *ctx) {
         auto &f = *static_cast<Fx *>(ctx);
-        if (ReadULongNoFence(reinterpret_cast<volatile ULONG *>(&f.info.f0_active)))
+        if (ReadULongNoFence(reinterpret_cast<volatile ULONG *>(&f.info.f0_active))) {
             InterlockedIncrement(&f.optionalWhileActive);
+            if (f.onOptional)
+                f.onOptional(f.userCtx);
+        }
         PoFxCompleteDevicePowerNotRequired(f.handle);
     }
     void report() {
