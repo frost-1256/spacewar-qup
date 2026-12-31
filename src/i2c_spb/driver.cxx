@@ -529,7 +529,7 @@ NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, siz
             s.quarantined = d.bus().quarantine;
             if (d.online) {
                 auto &a = d.hw.ahb[d.desc->wrapper];
-                s.vote2 = d.hw.vote.read(8);
+                s.vote2 = d.hw.vote.read(qup::kActiveQupSocProfile.gccVote2ByteOff);
                 s.cbcr = a.read(d.desc->se_cbcr_off);
                 s.cmd = a.read(d.desc->se_cmd_rcgr_off);
                 s.dfs = a.read(d.desc->se_cmd_rcgr_off + 20);
@@ -663,7 +663,8 @@ NTSTATUS admit(Controller &d) {
     if (!d.entered || !d.pepInfo.pofx_registered || d.online) return STATUS_SUCCESS;
     if (!d.lease().ready()) return STATUS_DEVICE_NOT_READY;
     if (!d.desc->wrapper) {
-        Lease audio{d.hw, d.hw.buses[1], qup::kAllowlistedSes[1], 2};
+        Lease audio{d.hw, d.hw.buses[1],
+                    qup::kActiveQupSocProfile.ses[qup::kActiveQupSocProfile.audioI2cSeSlot], 2};
         if (!audio.ready()) return STATUS_DEVICE_NOT_READY;
     }
     auto st = d.hw.power.publish(d.desc->wrapper, d.pepInfo);
@@ -775,13 +776,13 @@ NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translated) {
         auto r = WdfCmResourceListGetDescriptor(raw, i);
         auto t = WdfCmResourceListGetDescriptor(translated, i);
         if (!r || !t) return STATUS_NOT_SUPPORTED;
-        if (t->Type == CmResourceTypeMemory && t->u.Memory.Length >= 4096 &&
-            ULONGLONG(t->u.Memory.Start.QuadPart) == qup::kAllowlistedSes[expected].se_phys) {
+        if (t->Type == CmResourceTypeMemory && t->u.Memory.Length >= qup::kActiveQupSocProfile.pageSize &&
+            ULONGLONG(t->u.Memory.Start.QuadPart) == qup::kActiveQupSocProfile.ses[expected].se_phys) {
             if (base) return STATUS_NOT_SUPPORTED;
             base = ULONGLONG(t->u.Memory.Start.QuadPart);
         }
         if (t->Type == CmResourceTypeInterrupt && r->Type == CmResourceTypeInterrupt &&
-            r->u.Interrupt.Vector == qup::kAllowlistedSes[expected].gsi) {
+            r->u.Interrupt.Vector == qup::kActiveQupSocProfile.ses[expected].gsi) {
             if (ir) return STATUS_NOT_SUPPORTED;
             ir = r;
             it = t;
@@ -789,15 +790,17 @@ NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     }
     if (!ir || spbfifo::slot(base, ir->u.Interrupt.Vector) != expected)
         return STATUS_NOT_SUPPORTED;
-    d.desc = &qup::kAllowlistedSes[expected];
+    const auto &soc = qup::kActiveQupSocProfile;
+    d.desc = &soc.ses[expected];
     auto &b = d.bus();
     auto &hw = d.hw;
     auto w = d.desc->wrapper;
     if (!hw.power.open() || !hw.locks.open() || !hw.vote.map() ||
-        !hw.cores.map(0x123000) || !hw.ahb[w].map(w ? 0x118000 : 0x117000) || !b.se.map(base))
+        !hw.cores.map(soc.gccCoresPagePa) ||
+        !hw.ahb[w].map(soc.gccBase + soc.wrappers[w].ahb_page_off) || !b.se.map(base))
         return STATUS_INSUFFICIENT_RESOURCES;
     for (U i = 0; i < 2; ++i)
-        if (!b.pin[i].map(qup::kTlmmBase + d.desc->pins[i] * 4096u))
+        if (!b.pin[i].map(soc.tlmmBase + d.desc->pins[i] * soc.pageSize))
             return STATUS_INSUFFICIENT_RESOURCES;
     WDF_INTERRUPT_CONFIG ic;
     WDF_INTERRUPT_CONFIG_INIT(&ic, isr, dpc);
@@ -836,10 +839,11 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
         id[bytes / sizeof(WCHAR) - 1]) return STATUS_NOT_SUPPORTED;
     UNICODE_STRING actual;
     RtlInitUnicodeString(&actual, id);
-    DECLARE_CONST_UNICODE_STRING(i2c2, L"ACPI\\QCOM0A10\\2");
-    DECLARE_CONST_UNICODE_STRING(ic10, L"ACPI\\QCOM0A10\\A");
-    int expected = RtlEqualUnicodeString(&actual, &i2c2, TRUE) ? 0 :
-                   RtlEqualUnicodeString(&actual, &ic10, TRUE) ? 2 : -1;
+    UNICODE_STRING i2c2, ic10;
+    RtlInitUnicodeString(&i2c2, qup::kActiveQupSocProfile.pepConsumers[U(pep::Node::I2C2)].instance_id);
+    RtlInitUnicodeString(&ic10, qup::kActiveQupSocProfile.pepConsumers[U(pep::Node::IC10)].instance_id);
+    int expected = RtlEqualUnicodeString(&actual, &i2c2, TRUE) ? int(qup::kActiveQupSocProfile.sharedI2cSeSlot) :
+                   RtlEqualUnicodeString(&actual, &ic10, TRUE) ? int(qup::kActiveQupSocProfile.nfcI2cSeSlot) : -1;
     if (expected < 0) return STATUS_NOT_SUPPORTED;
     d.expected = expected;
     st = pep::registerNode(dev, expected ? pep::Node::IC10 : pep::Node::I2C2, d.pepInfo);

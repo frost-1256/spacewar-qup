@@ -35,13 +35,13 @@ inline bool rate(U baud, Rate &out) {
     U root = baud * 16 * div;
     for (; div <= 4095 && root <= 96000000; ++div, root = baud * 16 * div) {
         if (pep::uartIndex(root) == ~0u) continue;
-        U a = 300000000, b = root;
+        U a = U(qup::kActiveQupSocProfile.parentGpll0EvenHz), b = root;
         while (b) {
             U t = a % b;
             a = b;
             b = t;
         }
-        U m = root / a, n = 300000000 / a;
+        U m = root / a, n = U(qup::kActiveQupSocProfile.parentGpll0EvenHz) / a;
         if (n <= 65535 && m && 2 * m <= n) {
             out = {root, (div << 4) | 1, m, ~(n - m) & 65535u, ~n & 65535u};
             return true;
@@ -108,7 +108,8 @@ struct Port {
     bool throttled;
     Byte ring[capacity];
     void init(bool bt) {
-        stats.se = bt ? 7 : 5;
+        const auto &soc = qup::kActiveQupSocProfile;
+        stats.se = soc.ses[bt ? soc.btUartSeSlot : soc.debugUartSeSlot].local_se;
         stats.version = 1;
         line = {115200, 8, 0, 0, bt};
     }

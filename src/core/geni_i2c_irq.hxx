@@ -2,11 +2,17 @@
 // Independent open-source SM7325 GENI FIFO engine based on reverse engineering.
 #pragma once
 #include "geni_i2c.hxx"
+#include "qup_soc_profile.hxx"
 namespace spbfifo {
 using namespace geni;
 constexpr U pending = 0xffffffff, cancelled = 0xfffffffe, maxTransfer = 560;
 inline int slot(uint64_t base, U gsi) {
-    return base == 0x984000 && gsi == 634 ? 0 : base == 0xa84000 && gsi == 386 ? 2 : -1;
+    const auto &soc = qup::kActiveQupSocProfile;
+    const auto &shared = soc.ses[soc.sharedI2cSeSlot];
+    const auto &nfc = soc.ses[soc.nfcI2cSeSlot];
+    return base == shared.se_phys && gsi == shared.gsi ? int(shared.slot)
+         : base == nfc.se_phys && gsi == nfc.gsi       ? int(nfc.slot)
+                                                       : -1;
 }
 struct Target { U bus, address, khz; };
 inline bool allowed(Target t) {

@@ -2,14 +2,22 @@
 // Independent encoding of the Spacewar PEP resource description.
 #pragma once
 #include <stdint.h>
+#include "qup_soc_profile.hxx"
 namespace pep {
 using U = uint32_t;
 enum class Node : U { I2C2, IC10, UARD, UAR8, SP14 };
-constexpr U rates[] = {7372800,  14745600, 29491200,  32000000,  48000000,  64000000,
-                       80000000, 96000000, 102400000, 112000000, 117964800, 128000000};
+inline constexpr U rates[12] = {
+    qup::kActiveQupSocProfile.pepRates[0],  qup::kActiveQupSocProfile.pepRates[1],
+    qup::kActiveQupSocProfile.pepRates[2],  qup::kActiveQupSocProfile.pepRates[3],
+    qup::kActiveQupSocProfile.pepRates[4],  qup::kActiveQupSocProfile.pepRates[5],
+    qup::kActiveQupSocProfile.pepRates[6],  qup::kActiveQupSocProfile.pepRates[7],
+    qup::kActiveQupSocProfile.pepRates[8],  qup::kActiveQupSocProfile.pepRates[9],
+    qup::kActiveQupSocProfile.pepRates[10], qup::kActiveQupSocProfile.pepRates[11],
+};
+static_assert(sizeof(rates) / sizeof(rates[0]) == qup::kActiveQupSocProfile.pepRateCount);
 inline U index(U hz) {
-    for (U i = 0; i < 12; i++)
-        if (rates[i] == hz)
+    for (U i = 0; i < qup::kActiveQupSocProfile.pepRateCount; i++)
+        if (qup::kActiveQupSocProfile.pepRates[i] == hz)
             return i;
     return ~0u;
 }
@@ -17,17 +25,10 @@ inline U index(U hz) {
 // Only these exact roots intersect the published UART PSTATE metadata.
 // An unsupported CLOCK request bugchecks inside PEP before it can return.
 constexpr U uartIndex(U hz) {
-    switch (hz) {
-    case 7372800: return 0;
-    case 14745600: return 1;
-    case 29491200: return 2;
-    case 32000000: return 3;
-    case 48000000: return 4;
-    case 64000000: return 5;
-    case 80000000: return 6;
-    case 96000000: return 7;
-    default: return ~0u;
-    }
+    for (U i = 0; i < qup::kActiveQupSocProfile.pepUartSafeRateCount; ++i)
+        if (qup::kActiveQupSocProfile.pepRates[i] == hz)
+            return i;
+    return ~0u;
 }
 struct Encoder {
     uint8_t *data;
@@ -106,61 +107,56 @@ struct Encoder {
         end(a);
     }
     void fabric(bool w, bool on) {
+        const auto &soc = qup::kActiveQupSocProfile;
+        const auto &wrap = soc.wrappers[w ? 1U : 0U];
         auto memory = [&]() {
-            route(w ? "ICBID_MASTER_QUP_1" : "ICBID_MASTER_QUP_0", "ICBID_SLAVE_EBI1", 153600000, 1666, on);
+            route(wrap.icb_master, soc.icbMemorySlave, 153600000, 1666, on);
         };
         if (on)
             memory();
-        route("ICBID_MASTER_APPSS_PROC", w ? "ICBID_SLAVE_QUP_1" : "ICBID_SLAVE_QUP_0", 148000000, 50000000,
-              on);
+        route(soc.icbAppssMaster, wrap.icb_slave, 148000000, 50000000, on);
         if (!on)
             memory();
-        route(w ? "ICBID_MASTER_QUP_CORE_1" : "ICBID_MASTER_QUP_CORE_0",
-              w ? "ICBID_SLAVE_QUP_CORE_1" : "ICBID_SLAVE_QUP_CORE_0", 5000, 3000, on);
+        route(wrap.icb_core_master, wrap.icb_core_slave, 5000, 3000, on);
     }
-    void resources(bool w, const char *se, bool i2c, bool on) {
-        const char *core = w ? "gcc_qupv3_wrap1_core_clk" : "gcc_qupv3_wrap0_core_clk";
-        const char *twice = w ? "gcc_qupv3_wrap1_core_2x_clk" : "gcc_qupv3_wrap0_core_2x_clk";
-        const char *m = w ? "gcc_qupv3_wrap_1_m_ahb_clk" : "gcc_qupv3_wrap_0_m_ahb_clk";
-        const char *s = w ? "gcc_qupv3_wrap_1_s_ahb_clk" : "gcc_qupv3_wrap_0_s_ahb_clk";
+    void resources(const qup::PepConsumerProfile &consumer, bool on) {
+        const bool w = consumer.wrapper != 0U;
+        const bool i2c = consumer.is_i2c != 0U;
+        const auto &wrap = qup::kActiveQupSocProfile.wrappers[w ? 1U : 0U];
         if (on) {
             fabric(w, true);
-            clock(core, 1);
-            clock(twice, 1);
-            clock(m, 1);
-            clock(s, 1);
-            clock(se, i2c ? 8 : 1, i2c ? 19200000 : 0);
-            // I2C2 owns the adjacent audio SE (0.2), which has no ACPI node.
-            if (i2c && !w) clock("gcc_qupv3_wrap0_s2_clk", 8, 19200000);
-            // IC10 owns the adjacent TZ Secure SPI14 SE (1.6, Goodix FP), which has no ACPI node.
-            if (i2c && w) clock("gcc_qupv3_wrap1_s6_clk", 1);
+            clock(wrap.core_clk, 1);
+            clock(wrap.core_2x_clk, 1);
+            clock(wrap.m_ahb_clk, 1);
+            clock(wrap.s_ahb_clk, 1);
+            clock(consumer.se_clk_name, i2c ? 8 : 1, i2c ? uint32_t(qup::kActiveQupSocProfile.parentBiTcxoHz) : 0);
+            if (consumer.companion_clk_name)
+                clock(consumer.companion_clk_name, consumer.companion_clk_action, consumer.companion_clk_hz);
         } else {
-            if (i2c && w) clock("gcc_qupv3_wrap1_s6_clk", 2);
-            if (i2c && !w) clock("gcc_qupv3_wrap0_s2_clk", 2);
-            clock(se, 2);
-            clock(s, 2);
-            clock(m, 2);
-            clock(core, 2);
-            clock(twice, 2);
+            if (consumer.companion_clk_name)
+                clock(consumer.companion_clk_name, 2);
+            clock(consumer.se_clk_name, 2);
+            clock(wrap.s_ahb_clk, 2);
+            clock(wrap.m_ahb_clk, 2);
+            clock(wrap.core_clk, 2);
+            clock(wrap.core_2x_clk, 2);
             fabric(w, false);
         }
     }
 };
 inline U build(Node id, uint8_t *buf, U cap) {
-    constexpr const char *paths[] = {"\\_SB.I2C2", "\\_SB.IC10", "\\_SB.UARD", "\\_SB.UAR8", "\\_SB.SP14"};
-    constexpr const char *se[] = {"gcc_qupv3_wrap0_s1_clk", "gcc_qupv3_wrap1_s1_clk",
-                                  "gcc_qupv3_wrap0_s5_clk", "gcc_qupv3_wrap0_s7_clk",
-                                  "gcc_qupv3_wrap1_s5_clk"};
+    const auto &soc = qup::kActiveQupSocProfile;
     U n = U(id);
-    if (n >= 5 || !buf)
+    if (n >= soc.pepConsumerCount || !buf)
         return 0;
-    bool uart = n == 2 || n == 3, w = n == 1 || n == 4;
+    const auto &consumer = soc.pepConsumers[n];
+    const bool uart = consumer.is_uart != 0U;
     Encoder e{buf, cap, 0, false};
     e.number(0x426f6541);
     e.number(0);
     e.number(1);
     auto dev = e.begin("DEVICE");
-    e.text(paths[n]);
+    e.text(consumer.acpi_path);
     for (U c = 0; c < (uart ? 2u : 1u); c++) {
         auto comp = e.begin("COMPONENT");
         e.integer(c);
@@ -168,20 +164,20 @@ inline U build(Node id, uint8_t *buf, U cap) {
             auto f = e.begin("FSTATE");
             e.integer(j);
             if (uart && !c)
-                e.resources(w, se[n], false, !j);
+                e.resources(consumer, !j);
             e.end(f);
         }
         if (uart && !c)
-            for (U i = 0; i < 12; i++) {
+            for (U i = 0; i < soc.pepRateCount; i++) {
                 auto p = e.begin("PSTATE");
                 e.integer(i);
-                e.clock(se[n], 3, rates[i]);
+                e.clock(consumer.se_clk_name, 3, soc.pepRates[i]);
                 e.end(p);
             }
-        if (n == 4) {
+        if (consumer.has_discoverable_pstate) {
             auto p = e.begin("DISCOVERABLE_PSTATE");
             e.text("CLOCK");
-            e.text(se[n]);
+            e.text(consumer.se_clk_name);
             e.end(p);
         }
         e.end(comp);
@@ -191,7 +187,7 @@ inline U build(Node id, uint8_t *buf, U cap) {
             auto d = e.begin("DSTATE");
             e.integer(j);
             if (!j || j == 3)
-                e.resources(w, se[n], n < 2, !j);
+                e.resources(consumer, !j);
             e.end(d);
         }
     e.end(dev);

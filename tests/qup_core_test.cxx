@@ -3,9 +3,20 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "../src/core/qup_soc_profile.hxx"
 #include "../src/core/qup_geni_core.hxx"
+#include "../src/core/geni_i2c_irq.hxx"
+#include "../src/core/geni_spi_gpi.hxx"
+#include "../src/core/pep_aeob.hxx"
 #include "../src/epiqup_probe_ioctl.h"
+
+static_assert(qup::kActiveQupSocProfile.socId == qup::kQupSocSm7325);
+static_assert(qup::FindSocProfile(qup::kQupSocSm7325) == &qup::kSocProfileSm7325);
+static_assert(qup::FindSocProfile(qup::kQupSocUnknown) == nullptr);
+static_assert(qup::FindSocProfile(9999U) == nullptr);
+static_assert(qup::kQupSocProfileCount >= 1);
 
 namespace {
 
@@ -146,7 +157,72 @@ void TestPackingAndDecoders() {
 
 } // namespace
 
+void TestSocProfile() {
+    CHECK(qup::FindSocProfile(0U) == nullptr);
+    CHECK(qup::FindSocProfile(474U) == nullptr);
+    CHECK(qup::FindSocProfile(476U) == nullptr);
+    const qup::QupSocProfile* p = qup::FindSocProfile(475U);
+    CHECK(p != nullptr);
+    CHECK(p == &qup::kSocProfileSm7325);
+    CHECK(p == &qup::kActiveQupSocProfile);
+    CHECK(p->referenceOnly == 0U);
+    CHECK(!strcmp(p->socName, "SM7325"));
+
+    // Bases & VOTE2 read-only guard
+    CHECK(p->gccBase == 0x00100000ULL && qup::kGccBase == p->gccBase);
+    CHECK(p->tlmmBase == 0x0F100000ULL && qup::kTlmmBase == p->tlmmBase);
+    CHECK(p->gccCoresPagePa == 0x00123000ULL);
+    CHECK(p->seRegionSize == 0x00004000U && p->pageSize == 0x00001000U);
+    CHECK(p->gccVote1Off == 0x00052000U && p->gccVote2Off == 0x00052008U);
+    CHECK(p->gccVote2PagePa == 0x00152000ULL && p->gccVote2Pa == 0x00152008ULL);
+    CHECK(p->gccVote2ByteOff == 0x00000008U);
+    uint32_t voteUnion = 0U;
+    for (uint32_t i = 0U; i < p->seCount; ++i) voteUnion |= p->ses[i].vote_mask;
+    CHECK(p->gccVote2AllTargetsMask == voteUnion);
+    CHECK(p->gccVote2AllTargetsMask == 0x08BE9BC0U);
+
+    // Wrappers & GPI
+    CHECK(p->wrapperCount == 2U);
+    CHECK(p->wrappers[0].wrapper_base == 0x009C0000ULL && p->wrappers[0].ahb_page_off == 0x00017000U);
+    CHECK(p->wrappers[0].gcc.vote_mask == 0x000003C0U && p->wrappers[0].core_rcg_off_in_core_page == 0x00CU);
+    CHECK(p->wrappers[1].wrapper_base == 0x00AC0000ULL && p->wrappers[1].ahb_page_off == 0x00018000U);
+    CHECK(p->wrappers[1].gcc.vote_mask == 0x003C0000U && p->wrappers[1].core_rcg_off_in_core_page == 0x144U);
+    CHECK(p->wrappers[1].gpi_base_pa == 0x00A04000U && p->wrappers[1].gpi_region_size == 0x00050000U);
+    CHECK(p->wrappers[1].gpi_channel_base_pa == 0x00A10000U && p->wrappers[1].gpi_channel_size == 0x00004000U);
+    CHECK(p->wrappers[1].gpi_irq0 == 311U && p->wrappers[1].gpi_irq1 == 312U);
+    CHECK(!wcscmp(p->wrappers[0].qgp_instance_id, L"ACPI\\QCOM0A88\\0"));
+    CHECK(!wcscmp(p->wrappers[1].qgp_instance_id, L"ACPI\\QCOM0A88\\1"));
+
+    // Board SE roles & UDFPS exclusion
+    CHECK(p->seCount == 6U);
+    CHECK(p->sharedI2cSeSlot == 0U && p->ses[p->sharedI2cSeSlot].se_phys == 0x00984000ULL);
+    CHECK(p->audioI2cSeSlot == 1U && p->ses[p->audioI2cSeSlot].se_phys == 0x00988000ULL);
+    CHECK(p->nfcI2cSeSlot == 2U && p->ses[p->nfcI2cSeSlot].se_phys == 0x00A84000ULL);
+    CHECK(p->touchSpiSeSlot == 3U && p->ses[p->touchSpiSeSlot].se_phys == 0x00A94000ULL);
+    CHECK(p->debugUartSeSlot == 4U && p->ses[p->debugUartSeSlot].se_phys == 0x00994000ULL);
+    CHECK(p->btUartSeSlot == 5U && p->ses[p->btUartSeSlot].se_phys == 0x0099C000ULL);
+    CHECK(p->udfpsSePhys == 0x00A98000ULL && p->udfpsLocalSe == 6U && p->udfpsVote1Mask == (1U << 13));
+    CHECK(!qup::IsAllowedSePhys(p->udfpsSePhys));
+    CHECK(!strcmp(p->udfpsClkName, "gcc_qupv3_wrap1_s6_clk"));
+
+    // Clock / DFS / PEP table & wired helpers
+    CHECK(p->parentBiTcxoHz == 19200000ULL && p->parentGpll0MainHz == 600000000ULL && p->parentGpll0EvenHz == 300000000ULL);
+    CHECK(p->spiClockHz == 48000000U && spi::kSpiClockHz == p->spiClockHz);
+    CHECK(p->maxDfsLevels == 8U && p->maxPerfStates == 32U && spi::kMaxPerfStates == p->maxPerfStates);
+    CHECK(p->pepRateCount == 12U && p->pepUartSafeRateCount == 8U && p->pepConsumerCount == 5U);
+    CHECK(pep::rates[0] == 7372800U && pep::rates[7] == 96000000U && pep::rates[11] == 128000000U);
+    CHECK(spbfifo::slot(0x984000, 634) == 0 && spbfifo::slot(0xA84000, 386) == 2 && spbfifo::slot(0xA98000, 390) == -1);
+    CHECK(spi::resource(true, 0xA04000, 0x50000, 311) && spi::resource(false, 0xA94000, 0x4000, 390));
+    CHECK(!spi::resource(false, 0xA98000, 0x4000, 390));
+    CHECK(!wcscmp(p->pepConsumers[0].instance_id, L"ACPI\\QCOM0A10\\2"));
+    CHECK(!wcscmp(p->pepConsumers[1].instance_id, L"ACPI\\QCOM0A10\\A"));
+    CHECK(!wcscmp(p->pepConsumers[2].instance_id, L"ACPI\\QCOM0A16\\6"));
+    CHECK(!wcscmp(p->pepConsumers[3].instance_id, L"ACPI\\QCOM0A16\\8"));
+    CHECK(!wcscmp(p->pepConsumers[4].instance_id, L"ACPI\\QCOM0A0E\\E"));
+}
+
 int main() {
+    TestSocProfile();
     TestAllowlist();
     TestRcgAndDfsDecoder();
     TestStage0AGates();

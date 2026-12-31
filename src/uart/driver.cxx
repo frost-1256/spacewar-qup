@@ -38,11 +38,13 @@ struct Clocks {
     const qup::SeDescriptor *d;
     Stage failure;
     bool map(const qup::SeDescriptor &descriptor) {
+        const auto &soc = qup::kActiveQupSocProfile;
         d = &descriptor;
-        if (!vote.map() || !root.map(0x117000) || !core.map(0x123000))
+        if (!vote.map() || !root.map(soc.gccBase + soc.wrappers[0].ahb_page_off) ||
+            !core.map(soc.gccCoresPagePa))
             return false;
         for (U i = 0; i < d->pin_count; i++)
-            if (!pin[i].map(qup::kTlmmBase + d->pins[i] * 4096u))
+            if (!pin[i].map(soc.tlmmBase + d->pins[i] * soc.pageSize))
                 return false;
         return true;
     }
@@ -75,11 +77,13 @@ struct Clocks {
         vote.close();
     }
     bool alive() {
+        const auto &w0 = qup::kActiveQupSocProfile.wrappers[0];
         if (!fx.info.f0_active || !qup::wrapperReady(vote, core, 0, d->vote_mask))
             return false;
-        U m = root.read(4), s = root.read(8);
+        U m = root.read(w0.gcc.m_ahb_cbcr & 0xFFFU), s = root.read(w0.gcc.s_ahb_cbcr & 0xFFFU);
         return (!(m >> 31) || (m & 2)) && (!(s >> 31) || (s & 2)) &&
-               !((core.read() | core.read(8) | root.read(d->se_cbcr_off)) >> 31) &&
+               !((core.read(w0.core_cbcr_in_core_page) | core.read(w0.core_2x_cbcr_in_core_page) |
+                  root.read(d->se_cbcr_off)) >> 31) &&
                !(root.read(d->se_cmd_rcgr_off) & 0x80000001);
     }
     bool acquire() {
@@ -986,7 +990,7 @@ NTSTATUS control(Device &d, WDFREQUEST r, ULONG code, size_t &count, Done &done)
     case QUP_POWER_INFO: return output(r, d.clocks.fx.info, count);
     case IOCTL_EPIUART_DIAG: {
         auto diag = s;
-        diag.vote = d.clocks.vote.read(8);
+        diag.vote = d.clocks.vote.read(qup::kActiveQupSocProfile.gccVote2ByteOff);
         diag.wakes = U(d.wakeCount);
         return output(r, diag, count);
     }
@@ -1373,7 +1377,7 @@ void diagControl(WDFQUEUE q, WDFREQUEST r, size_t out, size_t in, ULONG code) {
             continue;
         auto &o = resp->port[i];
         const bool isOnline = ReadAcquire(&p->online) != 0;
-        const U voteVal = isOnline ? p->clocks.vote.read(8) : 0u;
+        const U voteVal = isOnline ? p->clocks.vote.read(qup::kActiveQupSocProfile.gccVote2ByteOff) : 0u;
         {
             Guard g(*p);
             const auto &s = p->port.stats;
@@ -1578,9 +1582,11 @@ NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
              t = WdfCmResourceListGetDescriptor(translated, i);
         if (!r || !t)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
-        if (t->Type == CmResourceTypeMemory && t->u.Memory.Length >= 0x4000) {
-            for (U slot = 4; slot <= 5; slot++) {
-                auto candidate = qup::FindSe(slot);
+        if (t->Type == CmResourceTypeMemory && t->u.Memory.Length >= qup::kActiveQupSocProfile.seRegionSize) {
+            const auto &soc = qup::kActiveQupSocProfile;
+            const U uartSlots[2] = {soc.debugUartSeSlot, soc.btUartSeSlot};
+            for (U slot : uartSlots) {
+                auto candidate = &soc.ses[slot];
                 if (ULONGLONG(t->u.Memory.Start.QuadPart) == candidate->se_phys) {
                     if (desc)
                         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1589,7 +1595,9 @@ NTSTATUS prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
             }
         }
         if (t->Type == CmResourceTypeInterrupt && r->Type == CmResourceTypeInterrupt) {
-            if (r->u.Interrupt.Vector == 638 || r->u.Interrupt.Vector == 640)
+            const auto &soc = qup::kActiveQupSocProfile;
+            if (r->u.Interrupt.Vector == soc.ses[soc.debugUartSeSlot].gsi ||
+                r->u.Interrupt.Vector == soc.ses[soc.btUartSeSlot].gsi)
                 irq = i;
             else {
                 const bool isBt = (d.clocks.fx.node == pep::Node::UAR8);
@@ -1721,10 +1729,11 @@ NTSTATUS add(WDFDRIVER, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(status) || type != DEVPROP_TYPE_STRING || bytes < 2 || bytes > sizeof(id) ||
         bytes % sizeof(WCHAR) || id[bytes / 2 - 1]) return STATUS_NOT_SUPPORTED;
     auto &fx = d.clocks.fx;
-    if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\6")) {
+    const auto &soc = qup::kActiveQupSocProfile;
+    if (!_wcsicmp(id, soc.pepConsumers[U(pep::Node::UARD)].instance_id)) {
         fx.node = pep::Node::UARD;
         d.hubIdx = 0;
-    } else if (!_wcsicmp(id, L"ACPI\\QCOM0A16\\8")) {
+    } else if (!_wcsicmp(id, soc.pepConsumers[U(pep::Node::UAR8)].instance_id)) {
         fx.node = pep::Node::UAR8;
         d.hubIdx = 1;
     } else {

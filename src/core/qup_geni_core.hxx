@@ -10,35 +10,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "qup_soc_profile.hxx"
+
 namespace qup {
 
-// ---- Physical bases (SM7325 / spacewar) ------------------------------------
-inline constexpr uint64_t kGccBase        = 0x00100000ULL;
-inline constexpr uint64_t kTlmmBase       = 0x0F100000ULL;
-inline constexpr uint64_t kQup0Wrapper    = 0x009C0000ULL;
-inline constexpr uint64_t kQup1Wrapper    = 0x00AC0000ULL;
-inline constexpr uint32_t kSeRegionSize   = 0x00004000U;
-inline constexpr uint32_t kPageSize       = 0x00001000U;
+// ---- Physical bases (wired from kActiveQupSocProfile) ----------------------
+inline constexpr uint64_t kGccBase        = kActiveQupSocProfile.gccBase;
+inline constexpr uint64_t kTlmmBase       = kActiveQupSocProfile.tlmmBase;
+inline constexpr uint64_t kQup0Wrapper    = kActiveQupSocProfile.wrappers[0].wrapper_base;
+inline constexpr uint64_t kQup1Wrapper    = kActiveQupSocProfile.wrappers[1].wrapper_base;
+inline constexpr uint32_t kSeRegionSize   = kActiveQupSocProfile.seRegionSize;
+inline constexpr uint32_t kPageSize       = kActiveQupSocProfile.pageSize;
 
 // ---- GCC APCS branch vote bank (GCC + 0x52008 / 0x52000) -------------------
-inline constexpr uint32_t kGccVote2Off    = 0x00052008U; // All 6 target SEs + wrappers
-inline constexpr uint32_t kGccVote1Off    = 0x00052000U; // Goodix 1.6 only (bit 13)
-
-// Wrapper CBCR offsets from kGccBase
-struct WrapperGccInfo {
-    uint32_t index;
-    uint32_t vote_mask;      // m-ahb | s-ahb | core | core-2x in VOTE2
-    uint32_t m_ahb_cbcr;
-    uint32_t s_ahb_cbcr;
-    uint32_t core_cbcr;
-    uint32_t core_2x_cbcr;
-};
+inline constexpr uint32_t kGccVote2Off    = kActiveQupSocProfile.gccVote2Off; // All 6 target SEs + wrappers
+inline constexpr uint32_t kGccVote1Off    = kActiveQupSocProfile.gccVote1Off; // Goodix 1.6 only (bit 13)
 
 inline constexpr WrapperGccInfo kWrappers[2] = {
-    // QUP0: m-ahb b6 (0x40), s-ahb b7 (0x80), core b8 (0x100), core-2x b9 (0x200) -> 0x3C0
-    { 0U, 0x000003C0U, 0x00017004U, 0x00017008U, 0x00023000U, 0x00023008U },
-    // QUP1: core-2x b18 (0x40000), core b19 (0x80000), m-ahb b20 (0x100000), s-ahb b21 (0x200000) -> 0x3C0000
-    { 1U, 0x003C0000U, 0x00018004U, 0x00018008U, 0x00023138U, 0x00023140U },
+    kActiveQupSocProfile.wrappers[0].gcc,
+    kActiveQupSocProfile.wrappers[1].gcc,
 };
 
 // ---- GENI SE register offsets (SE-relative) --------------------------------
@@ -58,14 +48,9 @@ inline constexpr uint32_t kGeniIos              = 0x908U;
 inline constexpr uint32_t kGeniSeHwParam0       = 0xE24U;
 inline constexpr uint32_t kGeniSeHwParam1       = 0xE28U;
 
-// GENI protocol IDs in GENI_FW_REVISION_RO[15:8]
-inline constexpr uint32_t kProtoNone = 0U;
-inline constexpr uint32_t kProtoSpi  = 1U;
-inline constexpr uint32_t kProtoUart = 2U;
-inline constexpr uint32_t kProtoI2c  = 3U;
-
 // ---- Allowlisted 6 Spacewar SEs (QUP1 SE6 Goodix explicitly excluded) ------
 inline constexpr uint32_t kSeCount = 6U;
+static_assert(kSeCount == kActiveQupSocProfile.seCount);
 
 enum class SeSlot : uint32_t {
     Qup0Se1 = 0, // 0.1: Shared I2C (AW21018 Glyph, FSA4480, PM8008, RTC6226)
@@ -76,33 +61,13 @@ enum class SeSlot : uint32_t {
     Qup0Se7 = 5, // 0.7: BT HCI UART (UAR8)
 };
 
-struct SeDescriptor {
-    uint32_t slot;
-    uint32_t wrapper;         // 0 or 1
-    uint32_t local_se;        // 0..7
-    uint32_t global_se;       // wrapper * 8 + local_se
-    uint64_t se_phys;         // SE MMIO base
-    uint32_t gsi;             // ACPI GSI (SPI + 32)
-    uint32_t gcc_clk_id;      // DT clock ID
-    uint32_t vote_mask;       // Combined wrapper + SE mask at GCC+0x52008
-    uint32_t se_vote_bit;     // Individual SE bit mask at GCC+0x52008
-    uint32_t se_cbcr_off;     // Offset from kGccBase
-    uint32_t se_cmd_rcgr_off; // Offset from kGccBase (+4 CFG, +8 M, +C N, +10 D, +14 DFS)
-    uint32_t expected_proto;  // kProtoI2c / kProtoSpi / kProtoUart
-    uint8_t  shared;          // 1 for 0.1 (qcom,shared + critical)
-    uint8_t  pin_count;       // 2 or 4
-    uint16_t pins[4];         // TLMM GPIO numbers
-    const char* name;
-    const char* role;
-};
-
 inline constexpr SeDescriptor kAllowlistedSes[kSeCount] = {
-    { 0U, 0U, 1U,  1U, 0x00984000ULL, 634U, 0x46U, 0x00000BC0U, 0x00000800U, 0x0001713CU, 0x00017140U, kProtoI2c,  1U, 2U, { 4U,  5U,  0U,  0U }, "0.1", "I2C2 Shared (AW21018/FSA4480)" },
-    { 1U, 0U, 2U,  2U, 0x00988000ULL, 635U, 0x48U, 0x000013C0U, 0x00001000U, 0x0001726CU, 0x00017270U, kProtoI2c,  0U, 2U, { 8U,  9U,  0U,  0U }, "0.2", "I2C Isolated (TFA9873)" },
-    { 2U, 1U, 1U,  9U, 0x00A84000ULL, 386U, 0x58U, 0x00BC0000U, 0x00800000U, 0x0001813CU, 0x00018140U, kProtoI2c,  0U, 2U, { 36U, 37U, 0U,  0U }, "1.1", "IC10 I2C (NFC sn-nci)" },
-    { 3U, 1U, 5U, 13U, 0x00A94000ULL, 390U, 0x60U, 0x083C0000U, 0x08000000U, 0x000185FCU, 0x00018600U, kProtoSpi,  0U, 4U, { 52U, 53U, 54U, 55U }, "1.5", "SP14 SPI (FT3680 Touch)" },
-    { 4U, 0U, 5U,  5U, 0x00994000ULL, 638U, 0x4EU, 0x000083C0U, 0x00008000U, 0x000175FCU, 0x00017600U, kProtoUart, 0U, 2U, { 22U, 23U, 0U,  0U }, "0.5", "UARD UART (Debug)" },
-    { 5U, 0U, 7U,  7U, 0x0099C000ULL, 640U, 0x52U, 0x000203C0U, 0x00020000U, 0x0001785CU, 0x00017860U, kProtoUart, 0U, 4U, { 28U, 29U, 30U, 31U }, "0.7", "UAR8 UART (BT WCN6750)" },
+    kActiveQupSocProfile.ses[0],
+    kActiveQupSocProfile.ses[1],
+    kActiveQupSocProfile.ses[2],
+    kActiveQupSocProfile.ses[3],
+    kActiveQupSocProfile.ses[4],
+    kActiveQupSocProfile.ses[5],
 };
 
 inline constexpr const SeDescriptor* FindSe(uint32_t slot) noexcept {
@@ -168,9 +133,9 @@ struct SeRcgSample {
 //   src 6 = GPLL0 even (300 MHz)
 inline constexpr uint64_t ParentHzForSrc(uint32_t src) noexcept {
     switch (src) {
-    case 0U: return 19200000ULL;
-    case 1U: return 600000000ULL;
-    case 6U: return 300000000ULL;
+    case 0U: return kActiveQupSocProfile.parentBiTcxoHz;
+    case 1U: return kActiveQupSocProfile.parentGpll0MainHz;
+    case 6U: return kActiveQupSocProfile.parentGpll0EvenHz;
     default: return 0ULL;
     }
 }

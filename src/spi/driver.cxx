@@ -63,22 +63,25 @@ ClockRegs sampleClocks(Controller &d) {
     ClockRegs r{};
     if (!p.gcc.p)
         return r;
-    s.vote2 = p.vote.read(8);
-    s.cbcr = p.gcc.read(0x5fc);
-    s.cmd = p.gcc.read(0x600);
-    r.cfg = p.gcc.read(0x604);
-    r.m = p.gcc.read(0x608);
-    r.n = p.gcc.read(0x60c);
-    r.d = p.gcc.read(0x610);
-    r.dfs = p.gcc.read(0x614);
+    const auto &soc = qup::kActiveQupSocProfile;
+    const auto &touch = soc.ses[soc.touchSpiSeSlot];
+    const U cmd = touch.se_cmd_rcgr_off & 0xFFFU;
+    s.vote2 = p.vote.read(soc.gccVote2ByteOff);
+    s.cbcr = p.gcc.read(touch.se_cbcr_off & 0xFFFU);
+    s.cmd = p.gcc.read(cmd);
+    r.cfg = p.gcc.read(cmd + 0x04u);
+    r.m = p.gcc.read(cmd + 0x08u);
+    r.n = p.gcc.read(cmd + 0x0cu);
+    r.d = p.gcc.read(cmd + 0x10u);
+    r.dfs = p.gcc.read(cmd + 0x14u);
     if (r.dfs & 1u) {
-        U lvl = d.perfIndex < 8u ? d.perfIndex : ((r.dfs >> 1) & 15u);
+        U lvl = d.perfIndex < soc.maxDfsLevels ? d.perfIndex : ((r.dfs >> 1) & 15u);
         r.dfs_slot = lvl;
-        if (lvl < 8u) {
+        if (lvl < soc.maxDfsLevels) {
             U off = lvl * 4u;
-            r.dfs_cfg = p.gcc.read(0x61c + off);
-            r.dfs_m = p.gcc.read(0x65c + off);
-            r.dfs_n = p.gcc.read(0x69c + off);
+            r.dfs_cfg = p.gcc.read(cmd + 0x1cu + off);
+            r.dfs_m = p.gcc.read(cmd + 0x5cu + off);
+            r.dfs_n = p.gcc.read(cmd + 0x9cu + off);
         }
     }
     s.cfg = r.cfg;
@@ -652,10 +655,12 @@ NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST tr) {
     auto st = bind(dev, d);
     if (!NT_SUCCESS(st))
         return st;
-    if (!d.power.open() || !d.se.map(0xa94000))
+    const auto &soc = qup::kActiveQupSocProfile;
+    const auto &touch = soc.ses[soc.touchSpiSeSlot];
+    if (!d.power.open() || !d.se.map(touch.se_phys))
         return STATUS_INSUFFICIENT_RESOURCES;
-    for (U j = 0; j < 4; j++)
-        if (!d.pin[j].map(qup::kTlmmBase + (52 + j) * 4096))
+    for (U j = 0; j < touch.pin_count; j++)
+        if (!d.pin[j].map(soc.tlmmBase + touch.pins[j] * soc.pageSize))
             return STATUS_INSUFFICIENT_RESOURCES;
     st = rs.irq(dev, 0, isr, nullptr, &d.irq);
     return NT_SUCCESS(st) ? publish(dev, d) : st;

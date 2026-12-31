@@ -75,10 +75,11 @@ struct GccPages {
     RoIoMap cores;  // 0x00123000 (wrapper0/1 core & core-2x CBCR)
 
     bool MapAll() noexcept {
-        return vote.Map(qup::kGccBase + 0x00052000ULL, qup::kPageSize) &&
-               qup0.Map(qup::kGccBase + 0x00017000ULL, qup::kPageSize) &&
-               qup1.Map(qup::kGccBase + 0x00018000ULL, qup::kPageSize) &&
-               cores.Map(qup::kGccBase + 0x00023000ULL, qup::kPageSize);
+        const auto& soc = qup::kActiveQupSocProfile;
+        return vote.Map(soc.gccVote2PagePa, qup::kPageSize) &&
+               qup0.Map(soc.gccBase + soc.wrappers[0].ahb_page_off, qup::kPageSize) &&
+               qup1.Map(soc.gccBase + soc.wrappers[1].ahb_page_off, qup::kPageSize) &&
+               cores.Map(soc.gccCoresPagePa, qup::kPageSize);
     }
 
     const RoIoMap& SePage(uint32_t wrapper) const noexcept {
@@ -145,7 +146,7 @@ NTSTATUS HandleStage0A(EPIQUP_STAGE0A_OUT& out) noexcept {
 
     // Sample 1
     out.vote1_s1 = gcc.vote.Read32(0x000U);
-    out.vote2_s1 = gcc.vote.Read32(0x008U);
+    out.vote2_s1 = gcc.vote.Read32(qup::kActiveQupSocProfile.gccVote2ByteOff);
     const qup::WrapperCbcrSample w0_s1 = gcc.ReadWrapper(0U);
     const qup::WrapperCbcrSample w1_s1 = gcc.ReadWrapper(1U);
     qup::SeRcgSample se_s1[qup::kSeCount]{};
@@ -157,7 +158,7 @@ NTSTATUS HandleStage0A(EPIQUP_STAGE0A_OUT& out) noexcept {
 
     // Sample 2
     out.vote1_s2 = gcc.vote.Read32(0x000U);
-    out.vote2_s2 = gcc.vote.Read32(0x008U);
+    out.vote2_s2 = gcc.vote.Read32(qup::kActiveQupSocProfile.gccVote2ByteOff);
     const qup::WrapperCbcrSample w0_s2 = gcc.ReadWrapper(0U);
     const qup::WrapperCbcrSample w1_s2 = gcc.ReadWrapper(1U);
     qup::SeRcgSample se_s2[qup::kSeCount]{};
@@ -244,13 +245,14 @@ NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noe
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    const uint32_t vote2_off = qup::kActiveQupSocProfile.gccVote2ByteOff;
     uint32_t vote2_s2 = 0U;
     {
-        const uint32_t vote2_s1 = gcc.vote.Read32(0x008U);
+        const uint32_t vote2_s1 = gcc.vote.Read32(vote2_off);
         const qup::WrapperCbcrSample w_s1 = gcc.ReadWrapper(desc->wrapper);
         const qup::SeRcgSample se_s1 = gcc.ReadSe(*desc);
         KeStallExecutionProcessor(50U);
-        vote2_s2 = gcc.vote.Read32(0x008U);
+        vote2_s2 = gcc.vote.Read32(vote2_off);
         const qup::WrapperCbcrSample w_s2 = gcc.ReadWrapper(desc->wrapper);
         const qup::SeRcgSample se_s2 = gcc.ReadSe(*desc);
 
@@ -258,11 +260,11 @@ NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noe
         out.gate_flags = qup::EvaluateStage0AGates(*desc, vote2_s1, vote2_s2, w_s1, w_s2, se_s1, se_s2);
     }
 
-    const uint32_t root = desc->wrapper ? 0x144U : 0x00cU;
+    const uint32_t root = qup::kActiveQupSocProfile.wrappers[desc->wrapper].core_rcg_off_in_core_page;
     if ((gcc.cores.Read32(root) & 0x80000001U) ||
         !qup::Stage0BAllowed(out.gate_flags, allow_hwcg_ahb)) {
 
-        out.vote2_after = gcc.vote.Read32(0x008U);
+        out.vote2_after = gcc.vote.Read32(vote2_off);
         return STATUS_SUCCESS; // Returned cleanly with se_mmio_read_done == 0 and gate_flags populated
     }
 
@@ -292,7 +294,7 @@ NTSTATUS HandleStage0B(const EPIQUP_STAGE0B_IN& in, EPIQUP_STAGE0B_OUT& out) noe
 
     se_map.Reset();
 
-    out.vote2_after = gcc.vote.Read32(0x008U);
+    out.vote2_after = gcc.vote.Read32(vote2_off);
     return STATUS_SUCCESS;
 }
 

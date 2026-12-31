@@ -32,14 +32,17 @@ NTSTATUS releaseHardware(WDFDEVICE device, WDFCMRESLIST) {
 }
 NTSTATUS enterD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto &dev = *context(device);
-    bool ok = dev.power.open() && dev.locks.open() && dev.vote.map() && dev.cores.map(0x123000) && dev.ahb[0].map(0x117000) &&
-              dev.ahb[1].map(0x118000);
+    const auto &soc = qup::kActiveQupSocProfile;
+    bool ok = dev.power.open() && dev.locks.open() && dev.vote.map() &&
+              dev.cores.map(soc.gccCoresPagePa) &&
+              dev.ahb[0].map(soc.gccBase + soc.wrappers[0].ahb_page_off) &&
+              dev.ahb[1].map(soc.gccBase + soc.wrappers[1].ahb_page_off);
     for (U i = 0; i < 3 && ok; i++) {
         auto &b = dev.buses[i];
-        auto &d = qup::kAllowlistedSes[i];
+        auto &d = soc.ses[i];
         ok = b.se.map(d.se_phys);
         for (U j = 0; j < 2 && ok; j++)
-            ok = b.pin[j].map(qup::kTlmmBase + 4096u * d.pins[j]);
+            ok = b.pin[j].map(soc.tlmmBase + soc.pageSize * d.pins[j]);
     }
     if (!ok) {
         closeAll(dev);
@@ -55,14 +58,14 @@ void info(Device &dev, EPII2C_INFO &out) {
     for (U i = 0; i < 3; i++) {
         auto &b = dev.buses[i];
         Guard g(b.lock);
-        auto &d = qup::kAllowlistedSes[i];
+        auto &d = qup::kActiveQupSocProfile.ses[i];
         auto &page = dev.ahb[d.wrapper];
         auto &v = out.bus[i];
         v = b.stats;
         v.quarantined = b.quarantine;
         for (U j = 0; j < 2; j++)
             v.pin_ctl[j] = b.pin[j].read();
-        v.vote2 = dev.vote.read(8);
+        v.vote2 = dev.vote.read(qup::kActiveQupSocProfile.gccVote2ByteOff);
         pep::Token pin(dev.power, d.wrapper);
         if (!pin.held) {
             v.se_cbcr = v.cmd = v.dfs = ~0u;
@@ -80,14 +83,14 @@ void execute(Device &dev, Transfer &x, bool reset) {
     }
     auto &b = dev.buses[x.bus_id];
     Guard g(b.lock);
-    pep::Token pin(dev.power, qup::kAllowlistedSes[x.bus_id].wrapper);
+    pep::Token pin(dev.power, qup::kActiveQupSocProfile.ses[x.bus_id].wrapper);
     if (!pin.held) {
         x.result_code = EPII2C_CLOCK_FAIL;
         ++b.stats.err;
         b.stats.last_error = x.result_code;
         return;
     }
-    Lease lease{dev, b, qup::kAllowlistedSes[x.bus_id], 1};
+    Lease lease{dev, b, qup::kActiveQupSocProfile.ses[x.bus_id], 1};
     Pace pace;
     Engine<Page, Lease, Pace> engine{b.se, lease, pace, b.quarantine};
     auto start = pace.now();

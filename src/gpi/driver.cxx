@@ -171,7 +171,7 @@ void internal(WDFQUEUE q, WDFREQUEST r, size_t, size_t, ULONG code) {
         x->version == 1) {
         st = (x->tx || x->rx) ? transfer(d, *x, r) : STATUS_SUCCESS;
         x->stats.slot = d.slot;
-        x->stats.gsi = 311 + d.slot;
+        x->stats.gsi = qup::kActiveQupSocProfile.wrappers[1].gpi_irq0 + d.slot;
         x->stats.gpi_irq = d.count;
         x->stats.quarantined = d.e.quarantine;
     }
@@ -190,7 +190,7 @@ NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     }
     for (auto &w : d.w) {
         if (w.base)
-            MmUnmapIoSpace(w.base, 0x4000);
+            MmUnmapIoSpace(w.base, qup::kActiveQupSocProfile.wrappers[1].gpi_channel_size);
         w.base = nullptr;
     }
     d.power.close();
@@ -205,10 +205,11 @@ NTSTATUS prepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST tr) {
         return STATUS_NOT_SUPPORTED;
     if (!d.power.open())
         return STATUS_INSUFFICIENT_RESOURCES;
+    const auto &w1 = qup::kActiveQupSocProfile.wrappers[1];
     for (U k = 0; k < 2; k++) {
         PHYSICAL_ADDRESS a;
-        a.QuadPart = 0xa10000 + 0x4000 * k;
-        d.w[k].base = (PULONG)MmMapIoSpaceEx(a, 0x4000, PAGE_READWRITE | PAGE_NOCACHE);
+        a.QuadPart = w1.gpi_channel_base_pa + w1.gpi_channel_size * k;
+        d.w[k].base = (PULONG)MmMapIoSpaceEx(a, w1.gpi_channel_size, PAGE_READWRITE | PAGE_NOCACHE);
         if (!d.w[k].base)
             return STATUS_INSUFFICIENT_RESOURCES;
         auto st = rs.irq(dev, k, isr, wake, &d.irq[k]);

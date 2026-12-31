@@ -5,11 +5,15 @@
 namespace spi {
 using U = uint32_t;
 using A = uint64_t;
-constexpr U kSpiClockHz = 48000000u;
-constexpr U kMaxPerfStates = 32u;
+constexpr U kSpiClockHz = qup::kActiveQupSocProfile.spiClockHz;
+constexpr U kMaxPerfStates = qup::kActiveQupSocProfile.maxPerfStates;
 constexpr bool resource(bool g, A b, U size, U irq) {
-    return g ? b == 0xa04000 && size == 0x50000 && (irq == 311 || irq == 312)
-             : b == 0xa94000 && size == 0x4000 && irq == 390;
+    const auto &soc = qup::kActiveQupSocProfile;
+    const auto &w1 = soc.wrappers[1];
+    const auto &touch = soc.ses[soc.touchSpiSeSlot];
+    return g ? b == w1.gpi_base_pa && size == w1.gpi_region_size &&
+                   (irq == w1.gpi_irq0 || irq == w1.gpi_irq1)
+             : b == touch.se_phys && size == soc.seRegionSize && irq == touch.gsi;
 }
 inline U divider(U hz, U os = 1) {
     return hz && hz <= 50000000 && (os == 1 || os == 2) ? (kSpiClockHz + hz * os - 1) / (hz * os) : 0;
@@ -64,7 +68,7 @@ struct ClockRegs {
 inline bool decodeClockSample(const ClockRegs &r, U &resolvedHz) {
     if (r.dfs & 1u) {
         U lvl = r.dfs_slot;
-        if (lvl >= 8u) {
+        if (lvl >= qup::kActiveQupSocProfile.maxDfsLevels) {
             resolvedHz = 0;
             return false;
         }
@@ -121,7 +125,7 @@ struct Plan {
     U count, nt, nr;
     bool build(U hz, U t, U r, bool seq, A out, A in, U dfsIdx = 0) {
         U div = divider(hz);
-        if (!div || div > 4095 || dfsIdx >= 8 || t > 8192 || r > 8192 || !(t | r) ||
+        if (!div || div > 4095 || dfsIdx >= qup::kActiveQupSocProfile.maxDfsLevels || t > 8192 || r > 8192 || !(t | r) ||
             (seq ? (!t || !r) : (t && r && t != r)))
             return false;
         nt = t;

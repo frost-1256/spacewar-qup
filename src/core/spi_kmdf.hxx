@@ -27,10 +27,12 @@ struct Resources {
         return true;
     }
     static bool matches(WDFDEVICE dev, bool g) {
-        return matchesInstance(dev, g ? L"ACPI\\QCOM0A88\\1" : L"ACPI\\QCOM0A0E\\E");
+        const auto &soc = qup::kActiveQupSocProfile;
+        return matchesInstance(dev, g ? soc.wrappers[1].qgp_instance_id
+                                      : soc.pepConsumers[U(pep::Node::SP14)].instance_id);
     }
     static bool matchesQgp0(WDFDEVICE dev) {
-        return matchesInstance(dev, L"ACPI\\QCOM0A88\\0");
+        return matchesInstance(dev, qup::kActiveQupSocProfile.wrappers[0].qgp_instance_id);
     }
     bool check(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST translated, bool g) {
         if (!matches(dev, g)) return false;
@@ -48,7 +50,9 @@ struct Resources {
                 size = y->u.Memory.Length;
             }
             if (y->Type == CmResourceTypeInterrupt) {
-                U k = x->u.Interrupt.Vector - (g ? 311u : 390u);
+                const auto &soc = qup::kActiveQupSocProfile;
+                const U baseIrq = g ? soc.wrappers[1].gpi_irq0 : soc.ses[soc.touchSpiSeSlot].gsi;
+                U k = x->u.Interrupt.Vector - baseIrq;
                 if (x->Type != CmResourceTypeInterrupt || k > U(g) || r[k])
                     return false;
                 r[k] = x;
@@ -73,13 +77,22 @@ struct Power {
     bool leased;
     Page gcc, core;
     bool held, wrapperOnly;
-    bool open() { return wrapper.open() && vote.map() && gcc.map(0x118000) && core.map(0x123000); }
+    bool open() {
+        const auto &soc = qup::kActiveQupSocProfile;
+        return wrapper.open() && vote.map() &&
+               gcc.map(soc.gccBase + soc.wrappers[1].ahb_page_off) &&
+               core.map(soc.gccCoresPagePa);
+    }
     bool alive() {
-        U m = gcc.read(4), s = gcc.read(8);
-        return held && qup::wrapperReady(vote, core, 1, wrapperOnly ? 0x3c0000 : 0x83c0000) && (!(m >> 31) || (m & 2)) &&
-               (!(s >> 31) || (s & 2)) &&
-               !((core.read(0x138) | core.read(0x140)) >> 31) &&
-               (wrapperOnly || (!(gcc.read(0x5fc) >> 31) && !(gcc.read(0x600) & 0x80000001u)));
+        const auto &soc = qup::kActiveQupSocProfile;
+        const auto &w1 = soc.wrappers[1];
+        const auto &touch = soc.ses[soc.touchSpiSeSlot];
+        U m = gcc.read(w1.gcc.m_ahb_cbcr & 0xFFFU), s = gcc.read(w1.gcc.s_ahb_cbcr & 0xFFFU);
+        return held && qup::wrapperReady(vote, core, 1, wrapperOnly ? w1.gcc.vote_mask : touch.vote_mask) &&
+               (!(m >> 31) || (m & 2)) && (!(s >> 31) || (s & 2)) &&
+               !((core.read(w1.core_cbcr_in_core_page) | core.read(w1.core_2x_cbcr_in_core_page)) >> 31) &&
+               (wrapperOnly || (!(gcc.read(touch.se_cbcr_off & 0xFFFU) >> 31) &&
+                                !(gcc.read(touch.se_cmd_rcgr_off & 0xFFFU) & 0x80000001u)));
     }
     bool acquire(bool wrapperOnlyRequest = false) {
         wrapperOnly = wrapperOnlyRequest;
