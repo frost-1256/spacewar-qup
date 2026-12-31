@@ -116,18 +116,21 @@ template <class Atomic, class Ops> struct LeaseCycle {
         published = false;
         return true;
     }
-    // Consumer-side acquire with optional wake callback when wrapper is in D3.
-    // wokeOut is set true iff ops.wakeAcquire(w) succeeded and must be paired with ops.wakeRelease(w).
+    // Consumer-side acquire at PASSIVE_LEVEL ALWAYS pins StopIdle via wakeAcquire
+    // so the wrapper cannot enter D0->D3 withdraw() while a nested consumer
+    // (e.g. EpiSpi -> EpiGpi) holds a lease and tries to wake the wrapper.
+    // Non-passive callers keep the non-blocking fast-path gate check only.
     bool acquireOrWake(U w, bool passive, bool &wokeOut) {
         wokeOut = false;
-        if (access.acquire(w))
+        if (!access.shared || access.shared->version != 1 || w >= 2)
+            return false;
+        if (passive) {
+            if (!ops.wakeAcquire(w))
+                return false;
+            wokeOut = true;
             return true;
-        if (!passive || !access.shared || access.shared->version != 1 || w >= 2)
-            return false;
-        if (!ops.wakeAcquire(w))
-            return false;
-        wokeOut = true;
-        return true;
+        }
+        return access.acquire(w);
     }
     void releaseToken(U w, bool woke) {
         if (woke)
@@ -298,11 +301,11 @@ struct Bank : Access<Atomic> {
     }
     bool acquire(U w, HANDLE &wakeHandle) {
         wakeHandle = nullptr;
-        if (Access<Atomic>::acquire(w))
-            return true;
-        if (KeGetCurrentIrql() != PASSIVE_LEVEL || !shared || shared->version != 1 || w >= 2)
+        if (!shared || shared->version != 1 || w >= 2)
             return false;
-        return wakeAcquire(w, wakeHandle);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+            return wakeAcquire(w, wakeHandle);
+        return Access<Atomic>::acquire(w);
     }
     void release(U w, HANDLE &wakeHandle) {
         if (wakeHandle) {

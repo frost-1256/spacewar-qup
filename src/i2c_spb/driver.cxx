@@ -47,6 +47,7 @@ struct Hub {
     Controller *ports[2];
     EX_RUNDOWN_REF rundown[2];
     bool removing[2];
+    bool leaving[2];
 };
 using LeaseFile = pep::FileLeases<Controller>;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Controller, get)
@@ -66,7 +67,12 @@ NTSTATUS acquireLease(Hub &h, U w, Controller *&outDev) {
     WDFDEVICE dev = nullptr;
     {
         Guard m(h.mutex);
-        if (!h.ports[w] || h.removing[w] || !ExAcquireRundownProtection(&h.rundown[w]))
+        if (!h.ports[w] || h.removing[w])
+            return STATUS_DEVICE_NOT_READY;
+        if (h.leaving[w] && h.ports[w]->hw.power.shared &&
+            (pep::Atomic::load(h.ports[w]->hw.power.shared->slot[w].gate) & ~pep::online) != 0)
+            return STATUS_DEVICE_NOT_READY;
+        if (!ExAcquireRundownProtection(&h.rundown[w]))
             return STATUS_DEVICE_NOT_READY;
         d = h.ports[w];
         dev = d->dev;
@@ -505,7 +511,7 @@ NTSTATUS diagnostic(Hub &h, WDFREQUEST r, ULONG code, size_t in, size_t out, siz
         RtlZeroMemory(info, out);
         if (out == sizeof(SpbInfo)) {
             info->version[0] = 1;
-            info->version[3] = 10;
+            info->version[3] = 11;
         }
         for (U i = 0; i < 2; ++i) {
             auto ptr = h.ports[i];
@@ -635,6 +641,7 @@ NTSTATUS publish(WDFDEVICE dev, Controller &d) {
     }
     ExReInitializeRundownProtection(&h.rundown[idx]);
     h.removing[idx] = false;
+    h.leaving[idx] = false;
     entry = &d;
     d.published = true;
     return STATUS_SUCCESS;
@@ -686,17 +693,30 @@ NTSTATUS online(WDFDEVICE dev, WDF_POWER_DEVICE_STATE) {
 }
 NTSTATUS leave(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState) {
     auto &d = *get(dev);
-    if (targetState == WdfPowerDeviceD3Final && d.desc) {
+    bool markedLeaving = false;
+    U leaveIdx = 0;
+    if (d.desc) {
         auto &h = hub(dev);
         Guard m(h.mutex);
         U idx = d.desc->slot / 2;
-        if (h.ports[idx] == &d)
-            h.removing[idx] = true;
+        if (h.ports[idx] == &d) {
+            if (targetState == WdfPowerDeviceD3Final)
+                h.removing[idx] = true;
+            h.leaving[idx] = true;
+            markedLeaving = true;
+            leaveIdx = idx;
+        }
     }
     Guard guard(d.gate);
     d.entered = d.online = false;
     unlockBus(d);
-    return d.hw.power.withdraw(d.desc->wrapper);
+    auto st = d.hw.power.withdraw(d.desc->wrapper);
+    if (markedLeaving) {
+        auto &h = hub(dev);
+        Guard m(h.mutex);
+        h.leaving[leaveIdx] = false;
+    }
+    return st;
 }
 NTSTATUS release(WDFDEVICE dev, WDFCMRESLIST) {
     auto &d = *get(dev);

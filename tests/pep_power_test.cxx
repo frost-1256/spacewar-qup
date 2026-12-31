@@ -235,11 +235,12 @@ static void leaseCycleTests() {
         bool woke = false;
         assert(cycle.acquireOrWake(0, true, woke) && woke && ops.inD0 && ops.stopIdleRefs == 1);
         assert((bank.slot[0].gate & ~online) == 1 && bank.slot[0].count == int32_t(iter + 1));
-        // Second concurrent consumer while in D0 takes fast path (no extra StopIdle!).
+        // Second nested/concurrent PASSIVE consumer also pins StopIdle (1 -> 2)
+        // so the wrapper cannot start D0->D3 withdraw() between outer and inner leases.
         bool woke2 = false;
-        assert(cycle.acquireOrWake(0, true, woke2) && !woke2 && ops.stopIdleRefs == 1);
+        assert(cycle.acquireOrWake(0, true, woke2) && woke2 && ops.stopIdleRefs == 2);
         assert((bank.slot[0].gate & ~online) == 2 && bank.slot[0].count == int32_t(iter + 2));
-        // Release fast consumer, then wake consumer -> refcounts return strictly to 0.
+        // Release inner consumer, then outer consumer -> refcounts return strictly to 0.
         cycle.releaseToken(0, woke2);
         assert(ops.stopIdleRefs == 1 && (bank.slot[0].gate & ~online) == 1);
         cycle.releaseToken(0, woke);
@@ -273,16 +274,28 @@ static void leaseCycleTests() {
     ops.removing = true;
     assert(!cycle.acquireOrWake(0, true, woke) && !woke && ops.stopIdleCalls == beforeCalls);
     ops.removing = false;
-    // 8. Concurrent fast-path token blocks withdraw until released.
+    // 8. Concurrent non-passive fast-path token blocks withdraw until released.
     ops.failWaitZero = true;
     ops.inD0 = true;
     assert(cycle.publish(1, s));
     bool dw = false;
-    assert(cycle.acquireOrWake(1, true, dw) && !dw);
+    assert(cycle.acquireOrWake(1, false, dw) && !dw);
     assert(!cycle.withdraw(1)); // online cleared, active token still held
     assert(!cycle.access.acquire(1)); // new fast-path acquires blocked
     cycle.releaseToken(1, dw);
     ops.failWaitZero = false;
+    assert(cycle.withdraw(1) && !cycle.published && !bank.slot[1].gate);
+    assert(ops.stopIdleAccepted == ops.resumeIdleCalls && ops.stopIdleRefs == 0);
+    // 9. Nested EpiSpi -> EpiGpi PASSIVE leases keep StopIdle >= 1 across both scopes.
+    ops.inD0 = true;
+    assert(cycle.publish(1, s));
+    bool outerWoke = false, innerWoke = false;
+    assert(cycle.acquireOrWake(1, true, outerWoke) && outerWoke && ops.stopIdleRefs == 1);
+    assert(cycle.acquireOrWake(1, true, innerWoke) && innerWoke && ops.stopIdleRefs == 2);
+    cycle.releaseToken(1, innerWoke);
+    assert(ops.stopIdleRefs == 1 && (bank.slot[1].gate & ~online) == 1);
+    cycle.releaseToken(1, outerWoke);
+    assert(ops.stopIdleRefs == 0 && bank.slot[1].gate == int32_t(online));
     assert(cycle.withdraw(1) && !cycle.published && !bank.slot[1].gate);
     assert(ops.stopIdleAccepted == ops.resumeIdleCalls && ops.stopIdleRefs == 0);
     // Goodix opens its own wrapper-1 file. Explicit release, cleanup and

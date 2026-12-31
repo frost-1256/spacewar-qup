@@ -145,10 +145,12 @@ NTSTATUS transfer(Dev &d, Packet &x, WDFREQUEST req) {
     InterlockedExchange(&d.accessible, 0);
     WdfInterruptReleaseLock(irq);
     if (e.quarantine || !e.stop(i)) {
-        // Keep DMA storage referenced until reset. Never recycle a possible live mapping.
+        // Keep DMA storage referenced until reset. Never recycle a possible live mapping,
+        // but always drop the QUP power lease so I2C10 D0->D3 withdraw never deadlocks.
         for (auto b : d.buf)
             WdfObjectReference(b);
         WdfObjectReference(d.dma);
+        p.drop();
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
     if (d.error)
